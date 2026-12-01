@@ -224,7 +224,7 @@ export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
 
 # Valhalla-xmem defaults (mouse look, stats panel, frame pacing, unified pad).
 export VICTORY_OUTPUT="$RES"
-export VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}"
+export VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-0}"
 export VICTORY_KBM_PC="${VICTORY_KBM_PC:-1}"
 export VICTORY_NATIVE_INPUT="${VICTORY_NATIVE_INPUT:-0}"
 export VICTORY_ONE_PAD="${VICTORY_ONE_PAD:-1}"
@@ -258,6 +258,7 @@ if (( FSR == 1 )); then
     fi
     if (( FG == 1 )); then
         export VICTORY_FIDELITYFX_FRAMEGEN=1
+        export VICTORY_FG_SYNC="${VICTORY_FG_SYNC:-0}"
     fi
 fi
 

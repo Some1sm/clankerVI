@@ -29,6 +29,19 @@ CONSOLES = ["series-x", "series-s"]
 VRAM_ROOMS = ["Auto", "14336", "16384", "18432"]
 LOG_LEVELS = ["warn", "info", "error"]
 BACKENDS = ["D3D12 (vkd3d-proton)", "Vulkan 1.4 (experimental)"]
+FPS_CAPS = ["Uncapped (0ms)", "100 Hz (10ms)", "60 Hz (16.667ms)"]
+FSR_SCALES = ["Quality (0.67)", "Balanced (0.59)", "Performance (0.50)"]
+
+FPS_CAP_MAP = {
+    "Uncapped (0ms)": "0",
+    "100 Hz (10ms)": "10",
+    "60 Hz (16.667ms)": "16.667",
+}
+FSR_SCALE_MAP = {
+    "Quality (0.67)": "0.6667",
+    "Balanced (0.59)": "0.5882",
+    "Performance (0.50)": "0.50",
+}
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 WARM_RE = re.compile(r"(\d+)\s+of\s+(\d+),\s*([0-9.]+)\s*s")
@@ -57,9 +70,12 @@ class LauncherConfig:
     vram_room_mb: str = "Auto"
     log_level: str = "warn"
     backend: str = "D3D12 (vkd3d-proton)"
+    fps_cap: str = "Uncapped (0ms)"
+    fsr_scale: str = "Performance (0.50)"
     adapter: str = "7900 XTX"
     fsr: bool = True
     fg: bool = True
+    fg_vsync: bool = False
     raytracing: bool = False
 
     @classmethod
@@ -102,6 +118,11 @@ def build_command(cfg: LauncherConfig) -> list[str]:
         cmd.extend(["--more", f"VICTORY_VRAM_ROOM_MB={cfg.vram_room_mb}"])
     if cfg.backend.startswith("Vulkan"):
         cmd.extend(["--more", "VICTORY_BACKEND=vulkan"])
+    cmd.extend(["--more", f"VICTORY_FRAME_INTERVAL_MS={FPS_CAP_MAP.get(cfg.fps_cap, '0')}"])
+    if cfg.fsr or cfg.fg:
+        cmd.extend(["--more", f"VICTORY_FFX_SCALE={FSR_SCALE_MAP.get(cfg.fsr_scale, '0.50')}"])
+    if cfg.fg:
+        cmd.extend(["--more", f"VICTORY_FG_SYNC={'1' if cfg.fg_vsync else '0'}"])
     cmd.extend(["--more", f"VICTORY_LOG={cfg.log_level},victory_gpu::um=info"])
     return cmd
 
@@ -208,9 +229,12 @@ class LauncherApp:
         self.var_vram = tk.StringVar(value=self.cfg.vram_room_mb)
         self.var_log = tk.StringVar(value=self.cfg.log_level)
         self.var_backend = tk.StringVar(value=self.cfg.backend)
+        self.var_fps_cap = tk.StringVar(value=self.cfg.fps_cap)
+        self.var_fsr_scale = tk.StringVar(value=self.cfg.fsr_scale)
         self.var_adapter = tk.StringVar(value=self.cfg.adapter)
         self.var_fsr = tk.BooleanVar(value=self.cfg.fsr)
         self.var_fg = tk.BooleanVar(value=self.cfg.fg)
+        self.var_fg_vsync = tk.BooleanVar(value=self.cfg.fg_vsync)
         self.var_rt = tk.BooleanVar(value=self.cfg.raytracing)
 
         ttk.Label(card, text="Game EXE:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
@@ -226,11 +250,14 @@ class LauncherApp:
         ttk.Label(card, text="Adapter:").grid(row=3, column=2, sticky="w", padx=(14, 8), pady=4)
         ttk.Entry(card, textvariable=self.var_adapter).grid(row=3, column=3, sticky="ew", pady=4)
         self._combo(card, 4, 0, "Backend:", self.var_backend, BACKENDS)
+        self._combo(card, 4, 2, "FPS Cap:", self.var_fps_cap, FPS_CAPS)
+        self._combo(card, 5, 0, "FSR Scale:", self.var_fsr_scale, FSR_SCALES)
 
         checks = ttk.Frame(card, style="Card.TFrame")
-        checks.grid(row=5, column=0, columnspan=5, sticky="w", pady=(8, 0))
+        checks.grid(row=6, column=0, columnspan=5, sticky="w", pady=(8, 0))
         ttk.Checkbutton(checks, text="FSR 4 Upscaler (--fsr)", variable=self.var_fsr).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(checks, text="Frame Generation (--fg)", variable=self.var_fg, command=self._on_fg_toggle).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(checks, text="FG VSync", variable=self.var_fg_vsync).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(checks, text="Ray Tracing (--raytracing)", variable=self.var_rt).pack(side="left")
 
         # Progress & controls card
@@ -307,9 +334,12 @@ class LauncherApp:
             vram_room_mb=self.var_vram.get(),
             log_level=self.var_log.get(),
             backend=self.var_backend.get(),
+            fps_cap=self.var_fps_cap.get(),
+            fsr_scale=self.var_fsr_scale.get(),
             adapter=self.var_adapter.get(),
             fsr=self.var_fsr.get(),
             fg=self.var_fg.get(),
+            fg_vsync=self.var_fg_vsync.get(),
             raytracing=self.var_rt.get(),
         )
 

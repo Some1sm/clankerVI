@@ -7782,8 +7782,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            // The proxy paces generated frames against the display.
-            let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
+            // The proxy paces generated frames against the display unless VICTORY_FG_SYNC=0.
+            static FG_SYNC: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+            let sync = FG_SYNC
+                .get_or_init(|| {
+                    std::env::var("VICTORY_FG_SYNC")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                })
+                .unwrap_or_else(|| u32::from(generated));
+            let status = p.swap_chain.Present(sync, DXGI_PRESENT(0));
             if let Some(fg) = &mut p.framegen {
                 fg.count_shown(&p.swap_chain);
             }
