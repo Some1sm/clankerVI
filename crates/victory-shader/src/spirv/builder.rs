@@ -30,6 +30,8 @@ const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
@@ -42,7 +44,8 @@ const OP_MEMBER_DECORATE: u16 = 72;
 const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
-const OP_CONVERT_F_TO_U: u16 = 110;
+const OP_CONVERT_F_TO_U: u16 = 109;
+const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
@@ -57,13 +60,26 @@ const OP_F_SUB: u16 = 131;
 const OP_I_MUL: u16 = 132;
 const OP_F_MUL: u16 = 133;
 const OP_F_DIV: u16 = 136;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
+const OP_LOGICAL_NOT: u16 = 168;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
+const OP_U_GREATER_THAN: u16 = 172;
+const OP_S_GREATER_THAN: u16 = 173;
+const OP_S_GREATER_THAN_EQUAL: u16 = 175;
 const OP_U_LESS_THAN: u16 = 176;
-const OP_U_GREATER_THAN_EQUAL: u16 = 179;
+const OP_S_LESS_THAN: u16 = 177;
+const OP_U_LESS_THAN_EQUAL: u16 = 178;
+const OP_S_LESS_THAN_EQUAL: u16 = 179;
+const OP_U_GREATER_THAN_EQUAL: u16 = 174;
+const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_ORD_NOT_EQUAL: u16 = 182;
 const OP_F_ORD_LESS_THAN: u16 = 184;
 const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
 const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
@@ -71,16 +87,33 @@ const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_BITWISE_NOT: u16 = 200;
+const OP_BIT_FIELD_INSERT: u16 = 201;
+const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_I_ADD: u16 = 234;
+const OP_ATOMIC_I_SUB: u16 = 235;
+const OP_ATOMIC_S_MIN: u16 = 236;
+const OP_ATOMIC_U_MIN: u16 = 237;
+const OP_ATOMIC_S_MAX: u16 = 238;
+const OP_ATOMIC_U_MAX: u16 = 239;
+const OP_ATOMIC_AND: u16 = 240;
+const OP_ATOMIC_OR: u16 = 241;
+const OP_ATOMIC_XOR: u16 = 242;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
+const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 
 // SPIR-V enums
 pub const CAP_SHADER: u32 = 1;
 pub const CAP_INT64: u32 = 11;
+pub const CAP_GROUP_NON_UNIFORM: u32 = 61;
+pub const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 pub const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 pub const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
@@ -98,6 +131,8 @@ pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 pub const STORAGE_INPUT: u32 = 1;
 pub const STORAGE_OUTPUT: u32 = 3;
+pub const STORAGE_WORKGROUP: u32 = 4;
+pub const STORAGE_FUNCTION: u32 = 7;
 pub const STORAGE_PUSH_CONSTANT: u32 = 9;
 pub const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
@@ -109,34 +144,57 @@ pub const DEC_DESCRIPTOR_SET: u32 = 34;
 pub const DEC_OFFSET: u32 = 35;
 
 pub const BUILTIN_POSITION: u32 = 0;
+pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 pub const BUILTIN_VERTEX_INDEX: u32 = 42;
 pub const MEMORY_ACCESS_ALIGNED: u32 = 0x2;
 
+pub const SCOPE_DEVICE: u32 = 1;
+pub const SCOPE_WORKGROUP: u32 = 2;
+pub const SCOPE_SUBGROUP: u32 = 3;
+pub const MEM_SEM_NONE: u32 = 0;
+pub const MEM_SEM_ACQUIRE_RELEASE: u32 = 0x8;
+pub const MEM_SEM_WORKGROUP_MEMORY: u32 = 0x100;
+
 // GLSL.std.450 instruction numbers
+pub const GLSL_TRUNC: u32 = 3;
 pub const GLSL_FABS: u32 = 4;
 pub const GLSL_FLOOR: u32 = 8;
 pub const GLSL_CEIL: u32 = 9;
+pub const GLSL_FRACT: u32 = 10;
+pub const GLSL_SIN: u32 = 13;
+pub const GLSL_COS: u32 = 14;
+pub const GLSL_EXP2: u32 = 29;
+pub const GLSL_LOG2: u32 = 30;
 pub const GLSL_SQRT: u32 = 31;
 pub const GLSL_INVERSE_SQRT: u32 = 32;
 pub const GLSL_FMIN: u32 = 37;
 pub const GLSL_UMIN: u32 = 38;
+pub const GLSL_SMIN: u32 = 39;
 pub const GLSL_FMAX: u32 = 40;
+pub const GLSL_UMAX: u32 = 41;
+pub const GLSL_SMAX: u32 = 42;
 pub const GLSL_FCLAMP: u32 = 43;
 pub const GLSL_FMA: u32 = 50;
+pub const GLSL_PACK_HALF2X16: u32 = 58;
+pub const GLSL_UNPACK_HALF2X16: u32 = 62;
 
 pub type Id = u32;
 
 pub struct ModuleBuilder {
     next_id: Id,
     capabilities: Vec<u32>,
+    caps_seen: std::collections::HashSet<u32>,
     ext_inst_imports: Vec<u32>,
+    ext_seen: HashMap<String, Id>,
     memory_model: Vec<u32>,
     entry_points: Vec<u32>,
     execution_modes: Vec<u32>,
     annotations: Vec<u32>,
     types_consts_globals: Vec<u32>,
     functions: Vec<u32>,
+    fn_entry_offset: Option<usize>,
+    fn_vars: Vec<u32>,
     const_u32: HashMap<u32, Id>,
     const_u64: HashMap<u64, Id>,
 }
@@ -152,13 +210,17 @@ impl ModuleBuilder {
         Self {
             next_id: 1,
             capabilities: Vec::new(),
+            caps_seen: std::collections::HashSet::new(),
             ext_inst_imports: Vec::new(),
+            ext_seen: HashMap::new(),
             memory_model: Vec::new(),
             entry_points: Vec::new(),
             execution_modes: Vec::new(),
             annotations: Vec::new(),
             types_consts_globals: Vec::new(),
             functions: Vec::new(),
+            fn_entry_offset: None,
+            fn_vars: Vec::new(),
             const_u32: HashMap::new(),
             const_u64: HashMap::new(),
         }
@@ -171,15 +233,21 @@ impl ModuleBuilder {
     }
 
     pub fn capability(&mut self, cap: u32) {
-        emit(&mut self.capabilities, OP_CAPABILITY, &[cap]);
+        if self.caps_seen.insert(cap) {
+            emit(&mut self.capabilities, OP_CAPABILITY, &[cap]);
+        }
     }
 
     pub fn ext_inst_import(&mut self, name: &str) -> Id {
+        if let Some(&id) = self.ext_seen.get(name) {
+            return id;
+        }
         let id = self.alloc_id();
         let mut ops = Vec::with_capacity(1 + str_words(name).len());
         ops.push(id);
         ops.extend_from_slice(&str_words(name));
         emit(&mut self.ext_inst_imports, OP_EXT_INST_IMPORT, &ops);
+        self.ext_seen.insert(name.to_owned(), id);
         id
     }
 
@@ -352,6 +420,13 @@ impl ModuleBuilder {
         id
     }
 
+    pub fn const_bool(&mut self, bool_ty: Id, val: bool) -> Id {
+        let id = self.alloc_id();
+        let op = if val { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE };
+        emit(&mut self.types_consts_globals, op, &[bool_ty, id]);
+        id
+    }
+
     pub fn const_u32(&mut self, u32_ty: Id, val: u32) -> Id {
         if let Some(&id) = self.const_u32.get(&val) {
             return id;
@@ -407,12 +482,35 @@ impl ModuleBuilder {
         emit(&mut self.functions, OP_FUNCTION, &[ret_ty, fn_id, 0, fn_ty]);
         let label_id = self.alloc_id();
         emit(&mut self.functions, OP_LABEL, &[label_id]);
+        self.fn_entry_offset = Some(self.functions.len());
+        self.fn_vars.clear();
         fn_id
+    }
+
+    pub fn function_variable(&mut self, ptr_ty: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.fn_vars, OP_VARIABLE, &[ptr_ty, id, STORAGE_FUNCTION]);
+        id
+    }
+
+    pub fn function_variable_init(&mut self, ptr_ty: Id, initializer: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.fn_vars,
+            OP_VARIABLE,
+            &[ptr_ty, id, STORAGE_FUNCTION, initializer],
+        );
+        id
     }
 
     pub fn end_function(&mut self) {
         emit(&mut self.functions, OP_RETURN, &[]);
         emit(&mut self.functions, OP_FUNCTION_END, &[]);
+        if let Some(at) = self.fn_entry_offset.take()
+            && !self.fn_vars.is_empty()
+        {
+            self.functions.splice(at..at, self.fn_vars.drain(..));
+        }
     }
 
     pub fn access_chain(&mut self, ptr_ty: Id, base: Id, indices: &[Id]) -> Id {
@@ -538,12 +636,114 @@ impl ModuleBuilder {
             CmpOp::IEq => OP_I_EQUAL,
             CmpOp::INe => OP_I_NOT_EQUAL,
             CmpOp::ULt => OP_U_LESS_THAN,
+            CmpOp::ULe => OP_U_LESS_THAN_EQUAL,
+            CmpOp::UGt => OP_U_GREATER_THAN,
             CmpOp::UGe => OP_U_GREATER_THAN_EQUAL,
+            CmpOp::SLt => OP_S_LESS_THAN,
+            CmpOp::SLe => OP_S_LESS_THAN_EQUAL,
+            CmpOp::SGt => OP_S_GREATER_THAN,
+            CmpOp::SGe => OP_S_GREATER_THAN_EQUAL,
+            CmpOp::FEq => OP_F_ORD_EQUAL,
+            CmpOp::FNe => OP_F_ORD_NOT_EQUAL,
             CmpOp::FLt => OP_F_ORD_LESS_THAN,
+            CmpOp::FLe => OP_F_ORD_LESS_THAN_EQUAL,
             CmpOp::FGt => OP_F_ORD_GREATER_THAN,
+            CmpOp::FGe => OP_F_ORD_GREATER_THAN_EQUAL,
         };
         let id = self.alloc_id();
         emit(&mut self.functions, opcode, &[bool_ty, id, a, b]);
+        id
+    }
+
+    pub fn logical_not(&mut self, bool_ty: Id, a: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_LOGICAL_NOT, &[bool_ty, id, a]);
+        id
+    }
+
+    pub fn logical_and(&mut self, bool_ty: Id, a: Id, b: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_LOGICAL_AND, &[bool_ty, id, a, b]);
+        id
+    }
+
+    pub fn logical_or(&mut self, bool_ty: Id, a: Id, b: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_LOGICAL_OR, &[bool_ty, id, a, b]);
+        id
+    }
+
+    pub fn control_barrier(&mut self, exec_scope: Id, mem_scope: Id, semantics: Id) {
+        emit(
+            &mut self.functions,
+            OP_CONTROL_BARRIER,
+            &[exec_scope, mem_scope, semantics],
+        );
+    }
+
+    pub fn atomic_rmw(
+        &mut self,
+        op: AtomicOp,
+        ty: Id,
+        ptr: Id,
+        scope: Id,
+        semantics: Id,
+        val: Id,
+    ) -> Id {
+        let opcode = match op {
+            AtomicOp::Exchange => OP_ATOMIC_EXCHANGE,
+            AtomicOp::IAdd => OP_ATOMIC_I_ADD,
+            AtomicOp::ISub => OP_ATOMIC_I_SUB,
+            AtomicOp::SMin => OP_ATOMIC_S_MIN,
+            AtomicOp::UMin => OP_ATOMIC_U_MIN,
+            AtomicOp::SMax => OP_ATOMIC_S_MAX,
+            AtomicOp::UMax => OP_ATOMIC_U_MAX,
+            AtomicOp::And => OP_ATOMIC_AND,
+            AtomicOp::Or => OP_ATOMIC_OR,
+            AtomicOp::Xor => OP_ATOMIC_XOR,
+        };
+        let id = self.alloc_id();
+        emit(&mut self.functions, opcode, &[ty, id, ptr, scope, semantics, val]);
+        id
+    }
+
+    pub fn bitfield_u_extract(&mut self, ty: Id, base: Id, offset: Id, count: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_BIT_FIELD_U_EXTRACT,
+            &[ty, id, base, offset, count],
+        );
+        id
+    }
+
+    pub fn bitfield_s_extract(&mut self, ty: Id, base: Id, offset: Id, count: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_BIT_FIELD_S_EXTRACT,
+            &[ty, id, base, offset, count],
+        );
+        id
+    }
+
+    pub fn bitfield_insert(&mut self, ty: Id, base: Id, insert: Id, offset: Id, count: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_BIT_FIELD_INSERT,
+            &[ty, id, base, insert, offset, count],
+        );
+        id
+    }
+
+    pub fn group_broadcast_first(&mut self, ty: Id, scope: Id, val: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+            &[ty, id, scope, val],
+        );
         id
     }
 
@@ -608,6 +808,12 @@ impl ModuleBuilder {
     pub fn convert_f_to_u(&mut self, ty: Id, operand: Id) -> Id {
         let id = self.alloc_id();
         emit(&mut self.functions, OP_CONVERT_F_TO_U, &[ty, id, operand]);
+        id
+    }
+
+    pub fn convert_f_to_s(&mut self, ty: Id, operand: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_CONVERT_F_TO_S, &[ty, id, operand]);
         id
     }
 
@@ -710,9 +916,33 @@ pub enum CmpOp {
     IEq,
     INe,
     ULt,
+    ULe,
+    UGt,
     UGe,
+    SLt,
+    SLe,
+    SGt,
+    SGe,
+    FEq,
+    FNe,
     FLt,
+    FLe,
     FGt,
+    FGe,
+}
+
+#[derive(Clone, Copy)]
+pub enum AtomicOp {
+    Exchange,
+    IAdd,
+    ISub,
+    SMin,
+    UMin,
+    SMax,
+    UMax,
+    And,
+    Or,
+    Xor,
 }
 
 fn emit(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {

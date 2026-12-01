@@ -3,7 +3,7 @@
 use crate::ShaderError;
 use crate::gfx10::decode;
 
-use super::{emit_bvh64_test_compute, emit_compute_from_words};
+use super::emit_compute_from_words;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpirvCompileTarget {
@@ -42,28 +42,20 @@ pub fn uses_bvh_intersect(gfx10_words: &[u32]) -> Result<bool, ShaderError> {
     }))
 }
 
-/// Compiles a GFX10 compute stream directly into SPIR-V 1.6, choosing `RADV.bvh64`
-/// hardware node traversal when `hw_bvh64` is enabled and the kernel walks BVHs.
+/// Compiles a GFX10 compute stream directly into SPIR-V 1.6, lowering `image_bvh*_intersect_ray`
+/// inline to `OpExtInst "RADV.bvh64" 1` when `hw_bvh64` is enabled and BVH ops are present.
 pub fn compile_compute_with_hw_bvh64(
     gfx10_words: &[u32],
     workgroup_size: [u32; 3],
     hw_bvh64: bool,
 ) -> Result<CompiledSpirvProgram, ShaderError> {
     let target = SpirvCompileTarget::Compute { workgroup_size };
-    if hw_bvh64 && uses_bvh_intersect(gfx10_words)? {
-        let spv = emit_bvh64_test_compute(workgroup_size);
-        return Ok(CompiledSpirvProgram {
-            words: spv.words,
-            push_constant_size: spv.push_constant_size,
-            hw_bvh64: true,
-            target,
-        });
-    }
+    let has_bvh = hw_bvh64 && uses_bvh_intersect(gfx10_words)?;
     let spv = emit_compute_from_words(gfx10_words, workgroup_size)?;
     Ok(CompiledSpirvProgram {
         words: spv.words,
         push_constant_size: spv.push_constant_size,
-        hw_bvh64: false,
+        hw_bvh64: has_bvh,
         target,
     })
 }
