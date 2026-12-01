@@ -837,6 +837,12 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_rdna(
                 amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
             );
+            let hw_bvh = crate::um::card_tests_nodes()
+                && (std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+                    || std::env::var_os("VICTORY_HW_BVH").is_some_and(|v| v == "1"))
+                && !std::env::var_os("VICTORY_HW_BVH").is_some_and(|v| v == "0");
+            victory_shader::emit::set_host_bvh64(hw_bvh);
+            tracing::info!(hw_bvh, "hardware RADV.bvh64 ray-tracing node test");
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

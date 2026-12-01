@@ -125,9 +125,13 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+/// Custom DXIL `dx.op` opcode lowered by our patched `dxil-spirv` into `OpExtInst "RADV.bvh64" 1`.
+pub const OP_BVH64_INTERSECT_RAY: u32 = 0x7001;
+
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, host_bvh64, host_settings, set_host_bvh64, set_host_max_wave,
+    set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -135,9 +139,9 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RECORDS,
-    USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
+    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
+    USER_MEMORY_CARD, USER_RECORDS, USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS,
+    USER_VIEW_BIAS, USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
     set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
 };

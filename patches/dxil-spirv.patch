@@ -1,0 +1,92 @@
+diff --git a/opcodes/opcodes_dxil_builtins.cpp b/opcodes/opcodes_dxil_builtins.cpp
+index 94f5d3f..a77e681 100644
+--- a/opcodes/opcodes_dxil_builtins.cpp
++++ b/opcodes/opcodes_dxil_builtins.cpp
+@@ -459,6 +459,60 @@ struct DXILDispatcher
+ // Sets up LUT once.
+ static DXILDispatcher global_dispatcher;
+ 
++static bool emit_radv_bvh64_intersect_ray(Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	if (instruction->getNumOperands() < 17)
++		return false;
++
++	auto &builder = impl.builder();
++	spv::Id u32_ty = builder.makeUintType(32);
++	spv::Id f32_ty = builder.makeFloatType(32);
++
++	spv::Id desc_ids[4];
++	for (unsigned i = 0; i < 4; i++)
++		desc_ids[i] = impl.get_id_for_value(instruction->getOperand(1 + i));
++
++	spv::Id ptr_ids[2] = {
++		impl.get_id_for_value(instruction->getOperand(5)),
++		impl.get_id_for_value(instruction->getOperand(6)),
++	};
++
++	spv::Id tmax_id = impl.get_id_for_value(instruction->getOperand(7));
++
++	spv::Id origin_ids[3], dir_ids[3], inv_dir_ids[3];
++	for (unsigned i = 0; i < 3; i++)
++	{
++		origin_ids[i] = impl.get_id_for_value(instruction->getOperand(8 + i));
++		dir_ids[i] = impl.get_id_for_value(instruction->getOperand(11 + i));
++		inv_dir_ids[i] = impl.get_id_for_value(instruction->getOperand(14 + i));
++	}
++
++	spv::Id desc_vec = impl.build_vector(u32_ty, desc_ids, 4);
++	spv::Id ptr_vec = impl.build_vector(u32_ty, ptr_ids, 2);
++	spv::Id origin_vec = impl.build_vector(f32_ty, origin_ids, 3);
++	spv::Id dir_vec = impl.build_vector(f32_ty, dir_ids, 3);
++	spv::Id inv_dir_vec = impl.build_vector(f32_ty, inv_dir_ids, 3);
++
++	spv::Id ext_id = builder.import("RADV.bvh64");
++	Operation *op = impl.allocate(spv::OpExtInst, builder.makeVectorType(u32_ty, 4));
++	op->add_id(ext_id);
++	op->add_literal(1);
++	op->add_id(desc_vec);
++	op->add_id(ptr_vec);
++	op->add_id(tmax_id);
++	op->add_id(origin_vec);
++	op->add_id(dir_vec);
++	op->add_id(inv_dir_vec);
++	impl.add(op);
++
++	impl.rewrite_value(instruction, op->id);
++	auto &meta = impl.llvm_composite_meta[instruction];
++	meta.access_mask = 0xf;
++	meta.components = 4;
++	meta.forced_composite = true;
++	return true;
++}
++
+ bool emit_dxil_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
+ {
+ 	// The opcode is encoded as a constant integer.
+@@ -466,6 +520,16 @@ bool emit_dxil_instruction(Converter::Impl &impl, const llvm::CallInst *instruct
+ 	if (!get_constant_operand(instruction, 0, &opcode))
+ 		return false;
+ 
++	if (opcode == 0x7001u)
++	{
++		if (!emit_radv_bvh64_intersect_ray(impl, instruction))
++		{
++			LOGE("Failed custom RADV BVH64 DXIL opcode 0x%x.\n", opcode);
++			return false;
++		}
++		return true;
++	}
++
+ 	if (opcode >= unsigned(DXIL::Op::Count))
+ 	{
+ 		LOGE("DXIL opcode %u is out of range.\n", opcode);
+@@ -492,6 +556,9 @@ bool dxil_instruction_has_side_effects(const llvm::CallInst *instruction)
+ 	if (!get_constant_operand(instruction, 0, &opcode))
+ 		return false;
+ 
++	if (opcode == 0x7001u)
++		return false;
++
+ 	if (instruction->getType()->getTypeID() == llvm::Type::TypeID::VoidTyID)
+ 		return true;
+ 

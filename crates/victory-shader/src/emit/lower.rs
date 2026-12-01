@@ -1996,11 +1996,12 @@ pub fn host_settings() -> [u32; 4] {
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
-        host_rdna(),
+        host_rdna() | (u32::from(host_bvh64()) << 31),
     ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_BVH64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
@@ -2008,10 +2009,27 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Tells the translator that the host driver supports patched RADV's hardware
+/// `RADV.bvh64` ray-tracing node test (`OP_BVH64_INTERSECT_RAY`).
+pub fn set_host_bvh64(on: bool) {
+    HOST_BVH64.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`host_bvh64`], for its thread only.
+    pub(super) static TEST_BVH64: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the translator lowers ray-tracing node tests to `OP_BVH64_INTERSECT_RAY`.
+pub fn host_bvh64() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BVH64.get() {
+        return on;
+    }
+    HOST_BVH64.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The bits of [`super::rdna`] that count on this host.

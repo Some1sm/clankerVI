@@ -407,6 +407,8 @@ struct Snapshot {
     /// Frame generation on, and the rate on the screen with its frames
     /// (equal to `fps` without it).
     fg: bool,
+    rt: bool,
+    hw_rt: bool,
     shown_fps: f64,
 }
 
@@ -595,13 +597,31 @@ impl GdiSurface {
             format!("{:5.1} FPS  {:4.1} ms", s.fps, s.ms)
         };
         self.text(self.font_head, 9, 6, 136, &head, fps_col(if s.fg { s.shown_fps } else { s.fps }));
-        let badge = format!(
-            "VIctory | {}  {}x{}  FG:{}",
-            s.mode_tag,
-            s.output_size[0],
-            s.output_size[1],
-            if s.fg { "ON" } else { "OFF" }
-        );
+        let rt_label = if !s.rt {
+            "OFF"
+        } else if s.hw_rt {
+            if mode == MODE_COMPACT { "HW" } else { "ON (HW)" }
+        } else {
+            "ON"
+        };
+        let badge = if mode == MODE_COMPACT {
+            format!(
+                "{}x{} FG:{} RT:{}",
+                s.output_size[0],
+                s.output_size[1],
+                if s.fg { "ON" } else { "OFF" },
+                rt_label,
+            )
+        } else {
+            format!(
+                "VIctory | {}  {}x{}  FG:{}  RT:{}",
+                s.mode_tag,
+                s.output_size[0],
+                s.output_size[1],
+                if s.fg { "ON" } else { "OFF" },
+                rt_label,
+            )
+        };
         self.text(self.font_bold, 146, 7, self.wide - 154, &badge, COL_CYAN);
 
         let gx = 9;
@@ -1290,19 +1310,15 @@ impl Panel {
         let (um_ram, um_vram, um_inplace, um_refused) = crate::um::panel_counts();
         let adapter = self.adapter.get_or_insert_with(|| gpu_name(host)).clone();
 
+        let rt = crate::pipeline::builder_runs();
+        let hw_rt = rt && victory_shader::emit::host_bvh64();
         let mode_tag = match std::env::var("VICTORY_FSR_4K")
             .ok()
             .as_deref()
             .map(str::trim)
         {
             Some(p) if !p.is_empty() && p != "0" => format!("xmem FSR4-{p}"),
-            _ => {
-                if crate::pipeline::builder_runs() {
-                    "xmem RT".to_owned()
-                } else {
-                    "xmem".to_owned()
-                }
-            }
+            _ => "xmem".to_owned(),
         };
 
         let bars_start = self.frame_times_ms.len().saturating_sub(GRAPH_BARS);
@@ -1365,6 +1381,8 @@ impl Panel {
             mem_load_pct,
             bars_ms,
             fg,
+            rt,
+            hw_rt,
             shown_fps,
         });
         self.changed = true;

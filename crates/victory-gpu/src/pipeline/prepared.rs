@@ -214,10 +214,15 @@ pub(super) fn pipeline(
 }
 
 pub(super) fn jobs() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    if let Ok(raw) = std::env::var("VICTORY_WARM_JOBS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return n.clamp(1, 16);
+    }
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
     let memory = crate::host::available_physical_ram()
         .map_or(4, |n| (n.saturating_sub(8 << 30) / (768 << 20)) as usize);
-    memory.min(cpus / 2).clamp(1, 10)
+    memory.min(cpus / 2).clamp(2, 10)
 }
 
 pub(super) fn warm() -> io::Result<()> {

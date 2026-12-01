@@ -106,6 +106,10 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 pub const USER_RECORDS: u32 = 0x107;
+/// `RootType::Other` code of the 4-dword hardware BVH64 unified-memory window:
+/// `[0] = card_addr >> 8`, `[1] = (card_addr >> 40) & 0xff`,
+/// `[2] = start_node` (title node index), `[3] = node_count`.
+pub const USER_MEMORY_CARD: u32 = 0x108;
 pub const RECORDS_SPACE: u32 = 0x40_0000;
 pub const RECORDS_CHUNKS: u32 = 64;
 pub const RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");

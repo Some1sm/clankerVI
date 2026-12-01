@@ -25,8 +25,9 @@
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
 
-use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
+use crate::emit::{OP_BVH64_INTERSECT_RAY, USER_MEMORY_CARD};
 use crate::resource::BvhNodes;
 
 #[cfg(test)]
@@ -167,6 +168,10 @@ impl<'a> Lower<'a> {
                     *w = self.i32_of(v)?;
                 }
                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
+                if super::host_bvh64() && !self.ray_probe && !self.loop_probe {
+                    self.bvh_hw_radv(inst, dst, pointer, &ray, low, high, sort, guard);
+                    return Ok(());
+                }
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
@@ -723,5 +728,154 @@ impl<'a> Lower<'a> {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
         })
+    }
+
+    /// Lowers `image_bvh*_intersect_ray` directly to our patched `dxil-spirv` -> `RADV.bvh64`
+    /// hardware ray-tracing intrinsic using `USER_MEMORY_CARD` unified-memory descriptor words.
+    #[allow(clippy::too_many_arguments)]
+    fn bvh_hw_radv(
+        &mut self,
+        inst: &Inst,
+        dst: u8,
+        pointer: V,
+        ray: &Ray,
+        low: V,
+        high: V,
+        sort: bool,
+        guard: Option<V>,
+    ) {
+        use crate::native::RootType;
+        let card_lo = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 0);
+        let card_hi = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 1);
+        let start_node = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 2);
+        let count_nodes = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 3);
+
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let i32t = self.s.t.i32;
+
+        // Compute `node_index = addr64 >> 6` and check `start_node <= node_index < start_node + count_nodes`.
+        let addr64 = self.join64(low, high);
+        let k6_64 = self.s.m.int_const(i64t, 6);
+        let k3_64 = self.s.m.int_const(i64t, 3);
+        let k32_64 = self.s.m.int_const(i64t, 32);
+        let node_index = self.s.m.bin(c, Bin::LShr, addr64, k6_64);
+        let start64 = self.s.m.cast(c, Cast::ZExt, start_node, i64t);
+        let count64 = self.s.m.cast(c, Cast::ZExt, count_nodes, i64t);
+        let rel_node = self.s.m.bin(c, Bin::Sub, node_index, start64);
+        let ge_start = self.s.m.cmp(c, pred::IUGE, node_index, start64);
+        let lt_count = self.s.m.cmp(c, pred::IULT, rel_node, count64);
+        let in_range = self.s.m.bin(c, Bin::And, ge_start, lt_count);
+
+        let k4 = self.s.m.i32(4);
+        let k6 = self.s.m.i32(6);
+        let k7 = self.s.m.i32(7);
+        let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+        let is_node = self.s.m.cmp(c, pred::IULT, kind, k6);
+        let in_card = self.s.m.bin(c, Bin::And, in_range, is_node);
+
+        // Compute `rel_ptr = (rel_node << 3) | zext(kind)`.
+        let shifted = self.s.m.bin(c, Bin::Shl, rel_node, k3_64);
+        let kind64 = self.s.m.cast(c, Cast::ZExt, kind, i64t);
+        let rel_ptr = self.s.m.bin(c, Bin::Or, shifted, kind64);
+        let ptr_lo = self.s.m.cast(c, Cast::Trunc, rel_ptr, i32t);
+        let ptr_hi64 = self.s.m.bin(c, Bin::LShr, rel_ptr, k32_64);
+        let ptr_hi = self.s.m.cast(c, Cast::Trunc, ptr_hi64, i32t);
+
+        let desc_w0 = card_lo;
+        let desc_w1 = if sort {
+            let sort_bit = self.s.m.i32(bvh::BOX_SORT);
+            self.s.m.bin(c, Bin::Or, card_hi, sort_bit)
+        } else {
+            card_hi
+        };
+        let desc_w2 = self.s.m.i32(0xffff_ffff);
+        let desc_w3 = self
+            .s
+            .m
+            .i32((bvh::DESCRIPTOR_TYPE << 28) | bvh::RETURN_BARYCENTRICS | 0x3ff);
+
+        // Fallback result when `!in_card` or guarded out: NONE for boxes (kind 4/5), MISS for triangles/other.
+        let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+        let none = self.s.m.i32(bvh::NONE);
+        let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let fallback: [V; 4] =
+            std::array::from_fn(|k| self.s.m.select(c, is_box, none, miss[k]));
+
+        let hw_guard = match guard {
+            Some(g) => Some(self.s.m.bin(c, Bin::And, g, in_card)),
+            None => Some(in_card),
+        };
+        let gate = self.begin_guarded(hw_guard);
+        let res = self.s.op(
+            self.cur,
+            "radvBvh64IntersectRay",
+            Attr::ReadOnly,
+            self.s.t.cbuf_ret,
+            OP_BVH64_INTERSECT_RAY,
+            &[
+                desc_w0,
+                desc_w1,
+                desc_w2,
+                desc_w3,
+                ptr_lo,
+                ptr_hi,
+                ray.extent,
+                ray.origin[0],
+                ray.origin[1],
+                ray.origin[2],
+                ray.direction[0],
+                ray.direction[1],
+                ray.direction[2],
+                ray.inverse[0],
+                ray.inverse[1],
+                ray.inverse[2],
+            ],
+        );
+        let pairs: Vec<(V, V)> = (0..4)
+            .map(|k| (self.s.m.extract(self.cur, res, k), fallback[k as usize]))
+            .collect();
+        let results = self.end_guarded(gate, &pairs);
+        for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        }
+    }
+}
+
+#[cfg(test)]
+mod hw_tests {
+    #[test]
+    fn host_bvh64_toggles_host_settings_bit() {
+        let prev = crate::emit::lower::TEST_BVH64.replace(Some(false));
+        let off = crate::emit::host_settings()[3];
+        crate::emit::lower::TEST_BVH64.set(Some(true));
+        let on = crate::emit::host_settings()[3];
+        crate::emit::lower::TEST_BVH64.set(prev);
+        assert_eq!(off & (1 << 31), 0);
+        assert_eq!(on & (1 << 31), 1 << 31);
+        assert_eq!(crate::emit::OP_BVH64_INTERSECT_RAY, 0x7001);
+        assert_eq!(crate::emit::USER_MEMORY_CARD, 0x108);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_bvh64_lowers_with_custom_op_and_user_memory_card() {
+        let prev = crate::emit::lower::TEST_BVH64.replace(Some(true));
+        let (shader, _) = crate::emit::intersect_tests::build(
+            true,
+            crate::emit::intersect_tests::WHOLE,
+        )
+        .expect("hw bvh64 should lower");
+        crate::emit::lower::TEST_BVH64.set(prev);
+        assert!(shader.user_data.iter().any(|u| {
+            u.root == crate::native::RootType::Other(crate::emit::USER_MEMORY_CARD)
+        }));
+        assert!(
+            shader
+                .dxil
+                .windows(b"radvBvh64IntersectRay".len())
+                .any(|w| w == b"radvBvh64IntersectRay")
+        );
     }
 }

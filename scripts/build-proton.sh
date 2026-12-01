@@ -99,6 +99,10 @@ build_drivers() {
     meson install -C "$deps/mesa/build"
 
     fetch_patched vkd3d https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d
+    if [[ -f "$ROOT/patches/dxil-spirv.patch" ]] && ! git -C "$deps/vkd3d/subprojects/dxil-spirv" apply --reverse --check "$ROOT/patches/dxil-spirv.patch" >/dev/null 2>&1; then
+        echo "==> Applying patches/dxil-spirv.patch"
+        git -C "$deps/vkd3d/subprojects/dxil-spirv" apply "$ROOT/patches/dxil-spirv.patch"
+    fi
     local vkd3d_args=(
         --cross-file "$deps/vkd3d/build-win64.txt"
         --buildtype release

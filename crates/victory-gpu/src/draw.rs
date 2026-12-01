@@ -1337,10 +1337,17 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use victory_shader::emit::{
-            USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_MEMORY_BASE, USER_MEMORY_CARD, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS,
         };
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == USER_MEMORY_CARD {
+            return crate::um::card_words()
+                .get(dword as usize)
+                .copied()
+                .unwrap_or(0);
         }
         if kind == victory_shader::emit::USER_RECORDS {
             return match self.heaps[0] {
