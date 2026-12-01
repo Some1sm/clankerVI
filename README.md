@@ -1,6 +1,14 @@
-# clankerVI
+# clankerVI (`main` / `nixos` — Legacy Wave 27/33 Baseline)
 
 Performance-focused Linux/Proton fork of `victory-proton`, targeting native **30+ fps** without frame generation on AMD Ryzen 7 9700X + Radeon RX 7900 XTX (RADV, NixOS).
+
+## Branches
+
+| Branch | Focus | Status |
+|---|---|---|
+| **`xmem`** | **Phases 1–3** unified-memory RX 7900 XTX runtime (patched RADV 26.3.1 `phys-split`, unlocked Frame Gen in `release`, async command-list recycler, 12-thread thin lists, Tkinter GUI launcher) | **Recommended active branch** |
+| **`vulkan-wip`** | **Phase 4** direct Vulkan 1.4 backend (`victory-vk`) + RDNA2 → SPIR-V 1.6 emitter on top of Phases 1–3 | Active Phase 4 R&D branch |
+| **`main` / `nixos`** *(this branch)* | Legacy copying-memory NixOS Proton fork (Wave 27 baseline + `VICTORY_LEARNED_ON_CARD=2` snapshots, `ntdll` `UFFD_WP` write-watch) | Archived / pre-xmem baseline |
 
 > [!WARNING]
 > **Known limitations & testing scope:**
