@@ -141,6 +141,7 @@ build_exe() {
     if [[ "$PROFILE" == "diag" ]]; then
         extra_args+=(--profile diag --features diagnostics)
     elif [[ "$PROFILE" == "release" ]]; then
+        export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=${VICTORY_TARGET_CPU:-native}"
         extra_args+=(--release --features keys)
     else
         echo "error: unsupported profile '$PROFILE' (expected 'diag' or 'release')" >&2

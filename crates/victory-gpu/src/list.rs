@@ -281,15 +281,14 @@ unsafe impl Send for RecycleBatch {}
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
-/// kept for [`fresh_list`]. Offloaded to a background recycler thread by
-/// default (`VICTORY_ASYNC_RECYCLE=0` disables) so `sender` does not block
-/// on `CommandList::Reset` or `CommandAllocator::Reset`.
+/// kept for [`fresh_list`]. Set `VICTORY_ASYNC_RECYCLE=1` to offload reset
+/// onto a background thread.
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     static TX: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<RecycleBatch>>>> =
         std::sync::OnceLock::new();
     let tx = TX.get_or_init(|| {
-        if std::env::var_os("VICTORY_ASYNC_RECYCLE").is_some_and(|v| v == "0") {
+        if !std::env::var_os("VICTORY_ASYNC_RECYCLE").is_some_and(|v| v == "1") {
             return None;
         }
         let (tx, rx) = std::sync::mpsc::channel::<RecycleBatch>();

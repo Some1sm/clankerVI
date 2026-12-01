@@ -2796,8 +2796,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// front of the first ([`refresh_front`], without which a later part's title
 /// bytes under an earlier part's declared writes would go missing).
 ///
-/// Defaults to `(24, 128)`; override with `VICTORY_JOINS=parts,lists` (e.g.
-/// `8,48` for baseline, `0,0` to disable).
+/// Defaults to `(8, 48)`; override with `VICTORY_JOINS=parts,lists` (e.g.
+/// `24,128` for wider batches, `0,0` to disable).
 pub(crate) fn joins() -> (usize, usize) {
     static JOINS: OnceLock<(usize, usize)> = OnceLock::new();
     *JOINS.get_or_init(|| {
@@ -2807,7 +2807,7 @@ pub(crate) fn joins() -> (usize, usize) {
                 let (p, l) = v.trim().split_once(',')?;
                 Some((p.trim().parse().ok()?, l.trim().parse().ok()?))
             })
-            .unwrap_or((24, 128))
+            .unwrap_or((8, 48))
     })
 }
 

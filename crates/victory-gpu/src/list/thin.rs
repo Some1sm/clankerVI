@@ -38,8 +38,8 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 2048;
-const THREADS: usize = 12;
+const CHUNK: usize = 1024;
+const THREADS: usize = 8;
 
 /// Whether list calls are only written down.
 pub(crate) fn on() -> bool {
@@ -316,7 +316,7 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let default_threads =
-        std::thread::available_parallelism().map_or(THREADS, |n| n.get().saturating_sub(2).clamp(4, THREADS));
+        std::thread::available_parallelism().map_or(THREADS, |n| (n.get() / 2).clamp(4, THREADS));
     let threads = std::env::var("VICTORY_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
