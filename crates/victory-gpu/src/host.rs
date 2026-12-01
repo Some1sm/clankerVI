@@ -2257,10 +2257,17 @@ mod relay_tests {
     }
 }
 
-/// The most host lists in the air before the flights are settled: their dynamic
-/// descriptor slots, upload memory and scratch chunks are held until then, and
-/// a frame's lists held all at once ran the slots out before (run 45).
-const LATE_MOST: usize = 256;
+/// Default maximum host lists in flight before stalling the submit relay;
+/// override with `VICTORY_LATE_MOST=128..1024` (default `384`).
+fn late_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LATE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(384, |n| n.clamp(128, 1024))
+    })
+}
 
 struct PlacedFlight {
     number: u64,
@@ -2802,8 +2809,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// front of the first ([`refresh_front`], without which a later part's title
 /// bytes under an earlier part's declared writes would go missing).
 ///
-/// Defaults to `(24, 128)`; override with `VICTORY_JOINS=parts,lists` (e.g.
-/// `8,48` for narrower batches, `0,0` to disable).
+/// Defaults to `(12, 64)`; override with `VICTORY_JOINS=parts,lists` (e.g.
+/// `24,128` for wider batches, `0,0` to disable).
 pub(crate) fn joins() -> (usize, usize) {
     static JOINS: OnceLock<(usize, usize)> = OnceLock::new();
     *JOINS.get_or_init(|| {
@@ -2813,7 +2820,7 @@ pub(crate) fn joins() -> (usize, usize) {
                 let (p, l) = v.trim().split_once(',')?;
                 Some((p.trim().parse().ok()?, l.trim().parse().ok()?))
             })
-            .unwrap_or((24, 128))
+            .unwrap_or((12, 64))
     })
 }
 
@@ -3009,7 +3016,7 @@ fn late_threads() {
             fail(format_args!("no thread to reset the lists of submissions sent ahead: {e}"));
         }
         tracing::info!(
-            most = LATE_MOST,
+            most = late_most(),
             "submissions are sent to the card without a wait for each, and landed by a thread of its own"
         );
     });
@@ -3150,7 +3157,7 @@ fn late_line(frames: f64) {
         ms[WHY_READ],
         waits[WHY_RUN],
         ms[WHY_RUN],
-        LATE_MOST,
+        late_most(),
         waits[WHY_MOST],
         ms[WHY_MOST],
         waits[WHY_FENCE],
@@ -3843,6 +3850,7 @@ impl Host {
             return;
         };
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let most_limit = late_most();
         let most = {
             let mut line = line();
             let Line {
@@ -3866,7 +3874,7 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            *flying >= most_limit
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -3874,7 +3882,7 @@ impl Host {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < most_limit);
         } else {
             LINE_MOVED.notify_one();
         }
