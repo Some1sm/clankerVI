@@ -2,7 +2,9 @@
 
 use std::sync::{Arc, OnceLock};
 
-use victory_vk::{BindlessHeap, VkDeviceContext, VkPipelineCache};
+use victory_vk::{
+    BindlessHeap, ComputePushConstants, ThreadCommandPool, VkDeviceContext, VkError, VkPipelineCache,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuBackend {
@@ -27,6 +29,34 @@ pub struct VulkanBackendState {
     pub ctx: Arc<VkDeviceContext>,
     pub heap: BindlessHeap,
     pub pipelines: VkPipelineCache,
+    pub hw_bvh64: bool,
+}
+
+impl VulkanBackendState {
+    /// Returns true when both unified-memory `NODE_TEST` (`RADV.bvh64`) and a
+    /// discrete Vulkan 1.4 context are active.
+    pub fn has_hw_bvh64(&self) -> bool {
+        self.hw_bvh64
+    }
+
+    /// Compiles/fetches a SPIR-V 1.6 compute pipeline and dispatches it on a
+    /// thread-local Vulkan 1.4 primary command buffer via push-constant BDA.
+    pub fn dispatch_compute_bda(
+        &self,
+        key: u64,
+        spirv_words: &[u32],
+        pc: ComputePushConstants,
+        groups: [u32; 3],
+    ) -> Result<u64, VkError> {
+        let pipeline = self.pipelines.get_or_create_compute(key, spirv_words, 40)?;
+        let mut pool = ThreadCommandPool::new(Arc::clone(&self.ctx))?;
+        let cmd = pool.begin_primary()?;
+        pipeline.cmd_bind_and_dispatch(cmd, &pc, groups);
+        pool.end(cmd)?;
+        let tv = self.ctx.submit_one(cmd)?;
+        self.ctx.wait_timeline(tv, 5_000_000_000)?;
+        Ok(tv)
+    }
 }
 
 static VK_STATE: OnceLock<Option<VulkanBackendState>> = OnceLock::new();
@@ -62,10 +92,12 @@ fn init_inner() -> Result<VulkanBackendState, victory_vk::VkError> {
     let ctx = VkDeviceContext::new_compute_only()?;
     let heap = BindlessHeap::new(Arc::clone(&ctx), 4096, 256)?;
     let pipelines = VkPipelineCache::new(Arc::clone(&ctx));
+    let hw_bvh64 = crate::um::card_tests_nodes();
     Ok(VulkanBackendState {
         ctx,
         heap,
         pipelines,
+        hw_bvh64,
     })
 }
 

@@ -14,7 +14,7 @@ use super::{Around, Clamp, uav_barrier};
 use crate::host::transition;
 
 /// The jobs of one pass.
-pub(crate) const JOBS: u32 = 256;
+pub(crate) const JOBS: u32 = 512;
 /// The bytes of its table in upload memory: the count, then the jobs.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.

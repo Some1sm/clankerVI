@@ -497,6 +497,35 @@ impl ModuleBuilder {
         id
     }
 
+    /// Emits `OpExtInst "RADV.bvh64" 1` (`nir_bvh64_intersect_ray_amd` in patched Mesa RADV):
+    /// `desc` (`uvec4`), `node_ptr` (`uvec2`), `tmax` (`f32`), `origin` (`vec3`), `dir` (`vec3`), `inv_dir` (`vec3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ext_inst_radv_bvh64(
+        &mut self,
+        ext_set: Id,
+        ty_v4u32: Id,
+        desc_v4u32: Id,
+        node_ptr_v2u32: Id,
+        tmax_f32: Id,
+        origin_v3f32: Id,
+        dir_v3f32: Id,
+        inv_dir_v3f32: Id,
+    ) -> Id {
+        self.ext_inst(
+            ty_v4u32,
+            ext_set,
+            1,
+            &[
+                desc_v4u32,
+                node_ptr_v2u32,
+                tmax_f32,
+                origin_v3f32,
+                dir_v3f32,
+                inv_dir_v3f32,
+            ],
+        )
+    }
+
     pub fn select(&mut self, ty: Id, cond: Id, obj1: Id, obj2: Id) -> Id {
         let id = self.alloc_id();
         emit(&mut self.functions, OP_SELECT, &[ty, id, cond, obj1, obj2]);

@@ -856,6 +856,160 @@ pub fn sample_fma_gfx10_words() -> Vec<u32> {
     ]
 }
 
+/// Emits a SPIR-V 1.6 compute module exercising patched Mesa's `RADV.bvh64` hardware
+/// ray-tracing instruction (`nir_bvh64_intersect_ray_amd` -> `image_bvh64_intersect_ray`):
+/// - `arg0`: input BDA array of 12 `u32` words per ray `[node_lo, node_hi, tmax_bits, orig.xyz, dir.xyz, inv.xyz]`
+/// - `arg1`: output BDA array of 4 `u32` words per ray
+/// - `arg2`: BVH base virtual address (`u64`)
+/// - `arg3`: descriptor flags (`lo = dword1_flags`, `hi = dword3_flags`)
+/// - `count`: ray count (`gl_GlobalInvocationID.x < count`)
+pub fn emit_bvh64_test_compute(workgroup_size: [u32; 3]) -> SpirvCompute {
+    let mut b = ModuleBuilder::new();
+    b.capability(CAP_SHADER);
+    b.capability(CAP_INT64);
+    b.capability(CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
+    let _glsl = b.ext_inst_import("GLSL.std.450");
+    let radv_bvh64 = b.ext_inst_import("RADV.bvh64");
+    b.memory_model(ADDR_PHYSICAL_STORAGE_BUFFER64, MEM_GLSL450);
+
+    let ty_void = b.type_void();
+    let ty_bool = b.type_bool();
+    let ty_u32 = b.type_int(32, 0);
+    let ty_u64 = b.type_int(64, 0);
+    let ty_f32 = b.type_float(32);
+    let ty_v2u32 = b.type_vector(ty_u32, 2);
+    let ty_v3u32 = b.type_vector(ty_u32, 3);
+    let ty_v4u32 = b.type_vector(ty_u32, 4);
+    let ty_v3f32 = b.type_vector(ty_f32, 3);
+    let ty_fn_void = b.type_function(ty_void, &[]);
+
+    let ty_ptr_in_v3u32 = b.type_pointer(STORAGE_INPUT, ty_v3u32);
+    let ty_pc_struct = b.type_struct(&[ty_u64, ty_u64, ty_u64, ty_u64, ty_u32, ty_u32]);
+    b.decorate(ty_pc_struct, DEC_BLOCK, &[]);
+    b.member_decorate(ty_pc_struct, 0, DEC_OFFSET, &[0]);
+    b.member_decorate(ty_pc_struct, 1, DEC_OFFSET, &[8]);
+    b.member_decorate(ty_pc_struct, 2, DEC_OFFSET, &[16]);
+    b.member_decorate(ty_pc_struct, 3, DEC_OFFSET, &[24]);
+    b.member_decorate(ty_pc_struct, 4, DEC_OFFSET, &[32]);
+    b.member_decorate(ty_pc_struct, 5, DEC_OFFSET, &[36]);
+
+    let ty_ptr_pc_struct = b.type_pointer(STORAGE_PUSH_CONSTANT, ty_pc_struct);
+    let ty_ptr_pc_u64 = b.type_pointer(STORAGE_PUSH_CONSTANT, ty_u64);
+    let ty_ptr_pc_u32 = b.type_pointer(STORAGE_PUSH_CONSTANT, ty_u32);
+    let ty_ptr_psb_u32 = b.type_pointer(STORAGE_PHYSICAL_STORAGE_BUFFER, ty_u32);
+
+    let var_gid = b.global_variable(ty_ptr_in_v3u32, STORAGE_INPUT);
+    b.decorate(var_gid, DEC_BUILTIN, &[BUILTIN_GLOBAL_INVOCATION_ID]);
+    let var_pc = b.global_variable(ty_ptr_pc_struct, STORAGE_PUSH_CONSTANT);
+
+    let c_0_u32 = b.const_u32(ty_u32, 0);
+    let c_1_u32 = b.const_u32(ty_u32, 1);
+    let c_2_u32 = b.const_u32(ty_u32, 2);
+    let c_3_u32 = b.const_u32(ty_u32, 3);
+    let c_4_u32 = b.const_u32(ty_u32, 4);
+    let c_ff_u32 = b.const_u32(ty_u32, 0xff);
+    let c_all_u32 = b.const_u32(ty_u32, 0xffff_ffff);
+    let c_8_u64 = b.const_u64(ty_u64, 8);
+    let c_16_u64 = b.const_u64(ty_u64, 16);
+    let c_32_u64 = b.const_u64(ty_u64, 32);
+    let c_40_u64 = b.const_u64(ty_u64, 40);
+    let c_48_u64 = b.const_u64(ty_u64, 48);
+
+    let main_id = b.begin_function(ty_void, ty_fn_void);
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", &[var_gid, var_pc]);
+    b.execution_mode_local_size(
+        main_id,
+        workgroup_size[0],
+        workgroup_size[1],
+        workgroup_size[2],
+    );
+
+    let gid_vec = b.load(ty_v3u32, var_gid);
+    let gid_x = b.composite_extract(ty_u32, gid_vec, 0);
+    let ptr_count = b.access_chain(ty_ptr_pc_u32, var_pc, &[c_4_u32]);
+    let count = b.load(ty_u32, ptr_count);
+
+    let in_bounds = b.cmp(CmpOp::ULt, ty_bool, gid_x, count);
+    let then_blk = b.alloc_id();
+    let merge_blk = b.alloc_id();
+    b.selection_merge(merge_blk, 0);
+    b.branch_conditional(in_bounds, then_blk, merge_blk);
+    b.block(then_blk);
+
+    let p0 = b.access_chain(ty_ptr_pc_u64, var_pc, &[c_0_u32]);
+    let arg0 = b.load(ty_u64, p0);
+    let p1 = b.access_chain(ty_ptr_pc_u64, var_pc, &[c_1_u32]);
+    let arg1 = b.load(ty_u64, p1);
+    let p2 = b.access_chain(ty_ptr_pc_u64, var_pc, &[c_2_u32]);
+    let bvh_base = b.load(ty_u64, p2);
+    let p3 = b.access_chain(ty_ptr_pc_u64, var_pc, &[c_3_u32]);
+    let desc_flags = b.load(ty_u64, p3);
+
+    // Build 4-dword BVH descriptor from `bvh_base` + `desc_flags` (lo -> w1, hi -> w3).
+    let base_shr8 = b.binop(BinOp::LShr, ty_u64, bvh_base, c_8_u64);
+    let desc_w0 = b.uconvert(ty_u32, base_shr8);
+    let base_shr40 = b.binop(BinOp::LShr, ty_u64, bvh_base, c_40_u64);
+    let base_hi = b.uconvert(ty_u32, base_shr40);
+    let base_hi8 = b.binop(BinOp::And, ty_u32, base_hi, c_ff_u32);
+    let w1_flags = b.uconvert(ty_u32, desc_flags);
+    let desc_w1 = b.binop(BinOp::Or, ty_u32, base_hi8, w1_flags);
+    let flags_shr32 = b.binop(BinOp::LShr, ty_u64, desc_flags, c_32_u64);
+    let desc_w3 = b.uconvert(ty_u32, flags_shr32);
+    let desc = b.composite_construct(ty_v4u32, &[desc_w0, desc_w1, c_all_u32, desc_w3]);
+
+    // Load 12 input dwords starting at arg0 + gid_x * 48.
+    let gid_u64 = b.uconvert(ty_u64, gid_x);
+    let in_off = b.binop(BinOp::IMul, ty_u64, gid_u64, c_48_u64);
+    let in_base = b.binop(BinOp::IAdd, ty_u64, arg0, in_off);
+    let mut in_words = [0u32; 12];
+    for (idx, slot) in in_words.iter_mut().enumerate() {
+        let byte_off = b.const_u64(ty_u64, (idx * 4) as u64);
+        let addr = b.binop(BinOp::IAdd, ty_u64, in_base, byte_off);
+        let ptr = b.convert_u_to_ptr(ty_ptr_psb_u32, addr);
+        *slot = b.load_aligned(ty_u32, ptr, 4);
+    }
+
+    let node_ptr = b.composite_construct(ty_v2u32, &[in_words[0], in_words[1]]);
+    let tmax = b.bitcast(ty_f32, in_words[2]);
+    let ox = b.bitcast(ty_f32, in_words[3]);
+    let oy = b.bitcast(ty_f32, in_words[4]);
+    let oz = b.bitcast(ty_f32, in_words[5]);
+    let dx = b.bitcast(ty_f32, in_words[6]);
+    let dy = b.bitcast(ty_f32, in_words[7]);
+    let dz = b.bitcast(ty_f32, in_words[8]);
+    let ix = b.bitcast(ty_f32, in_words[9]);
+    let iy = b.bitcast(ty_f32, in_words[10]);
+    let iz = b.bitcast(ty_f32, in_words[11]);
+
+    let origin = b.composite_construct(ty_v3f32, &[ox, oy, oz]);
+    let dir = b.composite_construct(ty_v3f32, &[dx, dy, dz]);
+    let inv_dir = b.composite_construct(ty_v3f32, &[ix, iy, iz]);
+
+    let result = b.ext_inst_radv_bvh64(
+        radv_bvh64, ty_v4u32, desc, node_ptr, tmax, origin, dir, inv_dir,
+    );
+
+    let out_off = b.binop(BinOp::IMul, ty_u64, gid_u64, c_16_u64);
+    let out_base = b.binop(BinOp::IAdd, ty_u64, arg1, out_off);
+    for comp in 0..4u32 {
+        let val = b.composite_extract(ty_u32, result, comp);
+        let byte_off = b.const_u64(ty_u64, u64::from(comp * 4));
+        let addr = b.binop(BinOp::IAdd, ty_u64, out_base, byte_off);
+        let ptr = b.convert_u_to_ptr(ty_ptr_psb_u32, addr);
+        b.store_aligned(ptr, val, 4);
+    }
+
+    b.branch(merge_blk);
+    b.block(merge_blk);
+    b.end_function();
+
+    SpirvCompute {
+        words: b.finish(),
+        workgroup_size,
+        push_constant_size: 40,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
