@@ -1,0 +1,488 @@
+//! Zero-dependency SPIR-V 1.6 binary module builder.
+//!
+//! Emits validated Vulkan 1.4 compute modules using the `PhysicalStorageBuffer64`
+//! addressing model so GFX10/RDNA2 kernels can directly dereference 64-bit GPU
+//! buffer device addresses passed via push constants.
+
+use std::collections::HashMap;
+
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+pub const SPIRV_VERSION_1_6: u32 = 0x0001_0600;
+const GENERATOR_ID: u32 = 0x5649_0001;
+
+// SPIR-V opcodes
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_MEMORY_MODEL: u16 = 14;
+const OP_ENTRY_POINT: u16 = 15;
+const OP_EXECUTION_MODE: u16 = 16;
+const OP_CAPABILITY: u16 = 17;
+const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_BOOL: u16 = 20;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_STRUCT: u16 = 30;
+const OP_TYPE_POINTER: u16 = 32;
+const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT: u16 = 43;
+const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_END: u16 = 56;
+const OP_VARIABLE: u16 = 59;
+const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_DECORATE: u16 = 71;
+const OP_MEMBER_DECORATE: u16 = 72;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_CONVERT_F_TO_U: u16 = 110;
+const OP_CONVERT_S_TO_F: u16 = 111;
+const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_U_CONVERT: u16 = 113;
+const OP_S_CONVERT: u16 = 114;
+const OP_CONVERT_U_TO_PTR: u16 = 120;
+const OP_BITCAST: u16 = 124;
+const OP_F_NEGATE: u16 = 127;
+const OP_I_ADD: u16 = 128;
+const OP_F_ADD: u16 = 129;
+const OP_I_SUB: u16 = 130;
+const OP_F_SUB: u16 = 131;
+const OP_I_MUL: u16 = 132;
+const OP_F_MUL: u16 = 133;
+const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+const OP_BITWISE_OR: u16 = 197;
+const OP_BITWISE_XOR: u16 = 198;
+const OP_BITWISE_AND: u16 = 199;
+const OP_BITWISE_NOT: u16 = 200;
+const OP_LABEL: u16 = 248;
+const OP_RETURN: u16 = 253;
+
+// SPIR-V enums
+pub const CAP_SHADER: u32 = 1;
+pub const CAP_INT64: u32 = 11;
+pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+
+pub const ADDR_PHYSICAL_STORAGE_BUFFER64: u32 = 5348;
+pub const MEM_GLSL450: u32 = 1;
+
+pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+
+pub const STORAGE_INPUT: u32 = 1;
+pub const STORAGE_PUSH_CONSTANT: u32 = 9;
+pub const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+
+pub const DEC_BLOCK: u32 = 2;
+pub const DEC_BUILTIN: u32 = 11;
+pub const DEC_OFFSET: u32 = 35;
+
+pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+pub const MEMORY_ACCESS_ALIGNED: u32 = 0x2;
+
+pub type Id = u32;
+
+pub struct ModuleBuilder {
+    next_id: Id,
+    capabilities: Vec<u32>,
+    ext_inst_imports: Vec<u32>,
+    memory_model: Vec<u32>,
+    entry_points: Vec<u32>,
+    execution_modes: Vec<u32>,
+    annotations: Vec<u32>,
+    types_consts_globals: Vec<u32>,
+    functions: Vec<u32>,
+    const_u32: HashMap<u32, Id>,
+    const_u64: HashMap<u64, Id>,
+}
+
+impl Default for ModuleBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModuleBuilder {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            capabilities: Vec::new(),
+            ext_inst_imports: Vec::new(),
+            memory_model: Vec::new(),
+            entry_points: Vec::new(),
+            execution_modes: Vec::new(),
+            annotations: Vec::new(),
+            types_consts_globals: Vec::new(),
+            functions: Vec::new(),
+            const_u32: HashMap::new(),
+            const_u64: HashMap::new(),
+        }
+    }
+
+    pub fn alloc_id(&mut self) -> Id {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn capability(&mut self, cap: u32) {
+        emit(&mut self.capabilities, OP_CAPABILITY, &[cap]);
+    }
+
+    pub fn ext_inst_import(&mut self, name: &str) -> Id {
+        let id = self.alloc_id();
+        let mut ops = Vec::with_capacity(1 + str_words(name).len());
+        ops.push(id);
+        ops.extend_from_slice(&str_words(name));
+        emit(&mut self.ext_inst_imports, OP_EXT_INST_IMPORT, &ops);
+        id
+    }
+
+    pub fn memory_model(&mut self, addressing: u32, memory: u32) {
+        emit(&mut self.memory_model, OP_MEMORY_MODEL, &[addressing, memory]);
+    }
+
+    pub fn entry_point(&mut self, exec_model: u32, func: Id, name: &str, interfaces: &[Id]) {
+        let words = str_words(name);
+        let mut ops = Vec::with_capacity(2 + words.len() + interfaces.len());
+        ops.push(exec_model);
+        ops.push(func);
+        ops.extend_from_slice(&words);
+        ops.extend_from_slice(interfaces);
+        emit(&mut self.entry_points, OP_ENTRY_POINT, &ops);
+    }
+
+    pub fn execution_mode_local_size(&mut self, func: Id, x: u32, y: u32, z: u32) {
+        emit(
+            &mut self.execution_modes,
+            OP_EXECUTION_MODE,
+            &[func, EXEC_MODE_LOCAL_SIZE, x, y, z],
+        );
+    }
+
+    pub fn decorate(&mut self, target: Id, decoration: u32, extra: &[u32]) {
+        let mut ops = Vec::with_capacity(2 + extra.len());
+        ops.push(target);
+        ops.push(decoration);
+        ops.extend_from_slice(extra);
+        emit(&mut self.annotations, OP_DECORATE, &ops);
+    }
+
+    pub fn member_decorate(&mut self, struct_ty: Id, member: u32, decoration: u32, extra: &[u32]) {
+        let mut ops = Vec::with_capacity(3 + extra.len());
+        ops.push(struct_ty);
+        ops.push(member);
+        ops.push(decoration);
+        ops.extend_from_slice(extra);
+        emit(&mut self.annotations, OP_MEMBER_DECORATE, &ops);
+    }
+
+    pub fn type_void(&mut self) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.types_consts_globals, OP_TYPE_VOID, &[id]);
+        id
+    }
+
+    pub fn type_bool(&mut self) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.types_consts_globals, OP_TYPE_BOOL, &[id]);
+        id
+    }
+
+    pub fn type_int(&mut self, width: u32, signedness: u32) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_TYPE_INT,
+            &[id, width, signedness],
+        );
+        id
+    }
+
+    pub fn type_float(&mut self, width: u32) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.types_consts_globals, OP_TYPE_FLOAT, &[id, width]);
+        id
+    }
+
+    pub fn type_vector(&mut self, component: Id, count: u32) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_TYPE_VECTOR,
+            &[id, component, count],
+        );
+        id
+    }
+
+    pub fn type_struct(&mut self, members: &[Id]) -> Id {
+        let id = self.alloc_id();
+        let mut ops = Vec::with_capacity(1 + members.len());
+        ops.push(id);
+        ops.extend_from_slice(members);
+        emit(&mut self.types_consts_globals, OP_TYPE_STRUCT, &ops);
+        id
+    }
+
+    pub fn type_pointer(&mut self, storage_class: u32, pointee: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_TYPE_POINTER,
+            &[id, storage_class, pointee],
+        );
+        id
+    }
+
+    pub fn type_function(&mut self, return_ty: Id, params: &[Id]) -> Id {
+        let id = self.alloc_id();
+        let mut ops = Vec::with_capacity(2 + params.len());
+        ops.push(id);
+        ops.push(return_ty);
+        ops.extend_from_slice(params);
+        emit(&mut self.types_consts_globals, OP_TYPE_FUNCTION, &ops);
+        id
+    }
+
+    pub fn const_u32(&mut self, u32_ty: Id, val: u32) -> Id {
+        if let Some(&id) = self.const_u32.get(&val) {
+            return id;
+        }
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_CONSTANT,
+            &[u32_ty, id, val],
+        );
+        self.const_u32.insert(val, id);
+        id
+    }
+
+    pub fn const_u64(&mut self, u64_ty: Id, val: u64) -> Id {
+        if let Some(&id) = self.const_u64.get(&val) {
+            return id;
+        }
+        let id = self.alloc_id();
+        let lo = val as u32;
+        let hi = (val >> 32) as u32;
+        emit(
+            &mut self.types_consts_globals,
+            OP_CONSTANT,
+            &[u64_ty, id, lo, hi],
+        );
+        self.const_u64.insert(val, id);
+        id
+    }
+
+    pub fn global_variable(&mut self, ptr_ty: Id, storage_class: u32) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_ty, id, storage_class],
+        );
+        id
+    }
+
+    pub fn begin_function(&mut self, ret_ty: Id, fn_ty: Id) -> Id {
+        let fn_id = self.alloc_id();
+        emit(&mut self.functions, OP_FUNCTION, &[ret_ty, fn_id, 0, fn_ty]);
+        let label_id = self.alloc_id();
+        emit(&mut self.functions, OP_LABEL, &[label_id]);
+        fn_id
+    }
+
+    pub fn end_function(&mut self) {
+        emit(&mut self.functions, OP_RETURN, &[]);
+        emit(&mut self.functions, OP_FUNCTION_END, &[]);
+    }
+
+    pub fn access_chain(&mut self, ptr_ty: Id, base: Id, indices: &[Id]) -> Id {
+        let id = self.alloc_id();
+        let mut ops = Vec::with_capacity(3 + indices.len());
+        ops.push(ptr_ty);
+        ops.push(id);
+        ops.push(base);
+        ops.extend_from_slice(indices);
+        emit(&mut self.functions, OP_ACCESS_CHAIN, &ops);
+        id
+    }
+
+    pub fn load(&mut self, ty: Id, ptr: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_LOAD, &[ty, id, ptr]);
+        id
+    }
+
+    pub fn load_aligned(&mut self, ty: Id, ptr: Id, align: u32) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_LOAD,
+            &[ty, id, ptr, MEMORY_ACCESS_ALIGNED, align],
+        );
+        id
+    }
+
+    pub fn store_aligned(&mut self, ptr: Id, obj: Id, align: u32) {
+        emit(
+            &mut self.functions,
+            OP_STORE,
+            &[ptr, obj, MEMORY_ACCESS_ALIGNED, align],
+        );
+    }
+
+    pub fn composite_extract(&mut self, ty: Id, composite: Id, index: u32) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_COMPOSITE_EXTRACT,
+            &[ty, id, composite, index],
+        );
+        id
+    }
+
+    pub fn bitcast(&mut self, ty: Id, operand: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_BITCAST, &[ty, id, operand]);
+        id
+    }
+
+    pub fn uconvert(&mut self, ty: Id, operand: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_U_CONVERT, &[ty, id, operand]);
+        id
+    }
+
+    pub fn sconvert(&mut self, ty: Id, operand: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_S_CONVERT, &[ty, id, operand]);
+        id
+    }
+
+    pub fn convert_u_to_f(&mut self, ty: Id, operand: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_CONVERT_U_TO_F, &[ty, id, operand]);
+        id
+    }
+
+    pub fn convert_s_to_f(&mut self, ty: Id, operand: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_CONVERT_S_TO_F, &[ty, id, operand]);
+        id
+    }
+
+    pub fn convert_f_to_u(&mut self, ty: Id, operand: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_CONVERT_F_TO_U, &[ty, id, operand]);
+        id
+    }
+
+    pub fn convert_u_to_ptr(&mut self, ptr_ty: Id, int_val: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_CONVERT_U_TO_PTR,
+            &[ptr_ty, id, int_val],
+        );
+        id
+    }
+
+    pub fn unop(&mut self, op: UnOp, ty: Id, a: Id) -> Id {
+        let opcode = match op {
+            UnOp::FNeg => OP_F_NEGATE,
+            UnOp::BitNot => OP_BITWISE_NOT,
+        };
+        let id = self.alloc_id();
+        emit(&mut self.functions, opcode, &[ty, id, a]);
+        id
+    }
+
+    pub fn binop(&mut self, op: BinOp, ty: Id, a: Id, b: Id) -> Id {
+        let opcode = match op {
+            BinOp::IAdd => OP_I_ADD,
+            BinOp::ISub => OP_I_SUB,
+            BinOp::IMul => OP_I_MUL,
+            BinOp::FAdd => OP_F_ADD,
+            BinOp::FSub => OP_F_SUB,
+            BinOp::FMul => OP_F_MUL,
+            BinOp::Shl => OP_SHIFT_LEFT_LOGICAL,
+            BinOp::LShr => OP_SHIFT_RIGHT_LOGICAL,
+            BinOp::AShr => OP_SHIFT_RIGHT_ARITHMETIC,
+            BinOp::And => OP_BITWISE_AND,
+            BinOp::Or => OP_BITWISE_OR,
+            BinOp::Xor => OP_BITWISE_XOR,
+        };
+        let id = self.alloc_id();
+        emit(&mut self.functions, opcode, &[ty, id, a, b]);
+        id
+    }
+
+    pub fn finish(self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(
+            5 + self.capabilities.len()
+                + self.ext_inst_imports.len()
+                + self.memory_model.len()
+                + self.entry_points.len()
+                + self.execution_modes.len()
+                + self.annotations.len()
+                + self.types_consts_globals.len()
+                + self.functions.len(),
+        );
+        out.extend_from_slice(&[
+            SPIRV_MAGIC,
+            SPIRV_VERSION_1_6,
+            GENERATOR_ID,
+            self.next_id,
+            0,
+        ]);
+        out.extend_from_slice(&self.capabilities);
+        out.extend_from_slice(&self.ext_inst_imports);
+        out.extend_from_slice(&self.memory_model);
+        out.extend_from_slice(&self.entry_points);
+        out.extend_from_slice(&self.execution_modes);
+        out.extend_from_slice(&self.annotations);
+        out.extend_from_slice(&self.types_consts_globals);
+        out.extend_from_slice(&self.functions);
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum UnOp {
+    FNeg,
+    BitNot,
+}
+
+#[derive(Clone, Copy)]
+pub enum BinOp {
+    IAdd,
+    ISub,
+    IMul,
+    FAdd,
+    FSub,
+    FMul,
+    Shl,
+    LShr,
+    AShr,
+    And,
+    Or,
+    Xor,
+}
+
+fn emit(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+    let word_count = (1 + operands.len()) as u32;
+    out.push((word_count << 16) | u32::from(opcode));
+    out.extend_from_slice(operands);
+}
+
+fn str_words(s: &str) -> Vec<u32> {
+    let bytes = s.as_bytes();
+    let total = bytes.len() + 1;
+    let word_count = total.div_ceil(4);
+    let mut words = vec![0u32; word_count];
+    for (i, &b) in bytes.iter().enumerate() {
+        words[i / 4] |= u32::from(b) << (8 * (i % 4));
+    }
+    words
+}

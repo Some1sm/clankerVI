@@ -17,6 +17,7 @@ pub mod ir;
 pub mod native;
 pub mod resource;
 pub mod spill;
+pub mod spirv;
 pub mod structure;
 
 /// The version of what the translator makes, part of the key of every
