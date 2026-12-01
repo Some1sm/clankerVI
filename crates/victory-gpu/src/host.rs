@@ -5358,6 +5358,7 @@ impl HostList {
         }
         if shadow.in_place() {
             crate::um::lazy::want(address, len);
+            crate::um::heat_from(address, len);
             deferred.hold_placed(shadow.clone());
             return;
         }
@@ -5379,6 +5380,7 @@ impl HostList {
     pub(crate) fn defer_page_write(&self, at: usize, len: usize) {
         if len != 0 {
             crate::um::lazy::want(at, len);
+            crate::um::heat_from(at, len);
             self.deferred().page_writes.add(at, len);
         }
     }
@@ -5396,6 +5398,7 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) {
             crate::um::lazy::want(address, len);
+            crate::um::heat_from(address, len);
             deferred.placed_writes.push((address, address + len));
         }
     }
