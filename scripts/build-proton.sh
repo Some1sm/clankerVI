@@ -163,7 +163,8 @@ build_exe() {
 
     local dest_dir="$ROOT/target/$PROFILE"
     mkdir -p "$dest_dir"
-    cp -f "$built" "$dest_dir/victory.exe"
+    install -m 755 "$built" "$dest_dir/victory.exe.tmp"
+    mv -f "$dest_dir/victory.exe.tmp" "$dest_dir/victory.exe"
     echo "==> Built: $dest_dir/victory.exe"
 }
 

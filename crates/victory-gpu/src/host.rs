@@ -2795,7 +2795,21 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// in calls of their own, and everything they refresh is brought up to date in
 /// front of the first ([`refresh_front`], without which a later part's title
 /// bytes under an earlier part's declared writes would go missing).
-pub(crate) const JOINS: (usize, usize) = (8, 48);
+///
+/// Defaults to `(24, 128)`; override with `VICTORY_JOINS=parts,lists` (e.g.
+/// `8,48` for baseline, `0,0` to disable).
+pub(crate) fn joins() -> (usize, usize) {
+    static JOINS: OnceLock<(usize, usize)> = OnceLock::new();
+    *JOINS.get_or_init(|| {
+        std::env::var("VICTORY_JOINS")
+            .ok()
+            .and_then(|v| {
+                let (p, l) = v.trim().split_once(',')?;
+                Some((p.trim().parse().ok()?, l.trim().parse().ok()?))
+            })
+            .unwrap_or((24, 128))
+    })
+}
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what

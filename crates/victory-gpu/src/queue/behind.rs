@@ -610,7 +610,7 @@ impl Work for Job {
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
-        let (most, most_lists) = crate::host::JOINS;
+        let (most, most_lists) = crate::host::joins();
         if most < 2 {
             return Err(next);
         }

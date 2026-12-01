@@ -271,12 +271,52 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
     }
 }
 
+#[cfg(windows)]
+struct RecycleBatch(Vec<Detached>, Vec<usize>);
+
+// SAFETY: Detached holds completed D3D12 host lists/COM handles, already sent across threads (see Idle).
+#[cfg(windows)]
+unsafe impl Send for RecycleBatch {}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
-/// kept for [`fresh_list`].
+/// kept for [`fresh_list`]. Offloaded to a background recycler thread by
+/// default (`VICTORY_ASYNC_RECYCLE=0` disables) so `sender` does not block
+/// on `CommandList::Reset` or `CommandAllocator::Reset`.
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    static TX: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<RecycleBatch>>>> =
+        std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        if std::env::var_os("VICTORY_ASYNC_RECYCLE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<RecycleBatch>();
+        let ok = std::thread::Builder::new()
+            .name(String::from("victory-recycle"))
+            .spawn(move || {
+                while let Ok(RecycleBatch(lists, ran)) = rx.recv() {
+                    recycle_now(lists, &ran);
+                }
+            });
+        match ok {
+            Ok(_) => Some(std::sync::Mutex::new(tx)),
+            Err(_) => None,
+        }
+    });
+    if let Some(tx) = tx {
+        let batch = RecycleBatch(lists, ran.to_vec());
+        if let Err(std::sync::mpsc::SendError(batch)) = tx.lock().unwrap_or_else(|e| e.into_inner()).send(batch) {
+            recycle_now(batch.0, &batch.1);
+        }
+    } else {
+        recycle_now(lists, ran);
+    }
+}
+
+#[cfg(windows)]
+fn recycle_now(lists: Vec<Detached>, ran: &[usize]) {
     for (
         i,
         Detached {
