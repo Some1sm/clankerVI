@@ -4,19 +4,19 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(200);
-const COLD: u8 = 150;
+const COLD: u8 = 250;
 const NEVER: u64 = 600;
 const BUSY: usize = 512;
 const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
-const PROBATION: u8 = 10;
-const WARM: u8 = 2;
+const PROBATION: u8 = 25;
+const WARM: u8 = 3;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
 const MOST: usize = 128;
-const RETIRES: usize = 48;
+const RETIRES: usize = 12;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
 

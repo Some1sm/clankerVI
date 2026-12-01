@@ -243,7 +243,7 @@ unsafe impl Sync for Um {}
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
-const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
+const CARD_KEPT_FOR_HOST: u64 = 6 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
 const PAGES: usize = 1 << 21;
