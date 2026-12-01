@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -101,6 +102,18 @@ def build_command(cfg: LauncherConfig) -> list[str]:
     return cmd
 
 
+def build_vulkan_test_command() -> tuple[list[str], dict[str, str]]:
+    """Build command + environment to run Phase 4 RDNA2->SPIR-V and victory-vk RADV tests."""
+    env = os.environ.copy()
+    icd = CACHE_DIR / "data" / "radeon_icd.json"
+    if icd.is_file():
+        env["VK_DRIVER_FILES"] = str(icd)
+    shell_cmd = "cargo test -p victory-shader --lib spirv && cargo test -p victory-vk -- --nocapture"
+    if shutil.which("cargo") and shutil.which("spirv-val"):
+        return (["bash", "-lc", shell_cmd], env)
+    return (["nix-shell", "--run", shell_cmd], env)
+
+
 def format_eta(seconds: float) -> str:
     secs = max(0, int(round(seconds)))
     return f"{secs // 60}m {secs % 60:02d}s"
@@ -140,6 +153,7 @@ class LauncherApp:
         self.log_buffer: list[str] = []
         self.log_visible = True
         self.start_time = 0.0
+        self.run_mode = "game"
 
         self._setup_style()
         self._build_ui()
@@ -232,6 +246,8 @@ class LauncherApp:
         self.btn_play.pack(side="left", padx=(0, 8))
         self.btn_stop = ttk.Button(btn_row, text="Stop", style="Danger.TButton", state="disabled", command=self._stop_game)
         self.btn_stop.pack(side="left", padx=(0, 8))
+        self.btn_vk_test = ttk.Button(btn_row, text="Test Vulkan 1.4", command=self._start_vk_test)
+        self.btn_vk_test.pack(side="left", padx=(0, 8))
         self.btn_toggle_log = ttk.Button(btn_row, text="Hide Log", command=self._toggle_log)
         self.btn_toggle_log.pack(side="right")
 
@@ -295,17 +311,51 @@ class LauncherApp:
             return
         cfg = self._current_cfg()
         cfg.save()
-        cmd = build_command(cfg)
+        self._spawn(
+            build_command(cfg),
+            None,
+            "Launching Proton / loading drivers...",
+            "game",
+        )
+
+    def _start_vk_test(self) -> None:
+        if self.proc is not None:
+            return
+        cmd, env = build_vulkan_test_command()
+        self._spawn(
+            cmd,
+            env,
+            "Running Vulkan 1.4 RADV compute tests...",
+            "vk_test",
+        )
+
+    def _spawn(
+        self,
+        cmd: list[str],
+        env: dict[str, str] | None,
+        status: str,
+        mode: str,
+    ) -> None:
+        if self.proc is not None:
+            return
+        self.run_mode = mode
         self.start_time = time.monotonic()
         self.progress.configure(mode="indeterminate")
         self.progress.start(15)
-        self.var_status.set("Launching Proton / loading drivers...")
+        self.var_status.set(status)
         self.btn_play.configure(state="disabled")
+        self.btn_vk_test.configure(state="disabled")
         self.btn_stop.configure(state="normal")
-        self._append_log(f"$ {shlex.join(cmd)}")
+        prefix = (
+            f"VK_DRIVER_FILES={shlex.quote(env['VK_DRIVER_FILES'])} "
+            if mode == "vk_test" and env and "VK_DRIVER_FILES" in env
+            else ""
+        )
+        self._append_log(f"$ {prefix}{shlex.join(cmd)}")
         self.proc = subprocess.Popen(
             cmd,
             cwd=str(REPO),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -351,9 +401,18 @@ class LauncherApp:
                 rc = self.proc.returncode if self.proc else 0
                 self.proc = None
                 self.progress.stop()
-                self.progress.configure(mode="determinate", value=0)
-                self.var_status.set(f"Exited cleanly (code {rc})" if rc == 0 else f"Exited (code {rc})")
+                if self.run_mode == "vk_test":
+                    if rc == 0:
+                        self.progress.configure(mode="determinate", value=100.0)
+                        self.var_status.set("Vulkan 1.4 tests passed")
+                    else:
+                        self.progress.configure(mode="determinate", value=0)
+                        self.var_status.set(f"Vulkan 1.4 tests failed (code {rc})")
+                else:
+                    self.progress.configure(mode="determinate", value=0)
+                    self.var_status.set(f"Exited cleanly (code {rc})" if rc == 0 else f"Exited (code {rc})")
                 self.btn_play.configure(state="normal")
+                self.btn_vk_test.configure(state="normal")
                 self.btn_stop.configure(state="disabled")
                 break
             self.log_buffer.append(item)
@@ -384,7 +443,17 @@ class LauncherApp:
 
 
 def main() -> int:
-    if "--dry-run" in sys.argv[1:]:
+    args = sys.argv[1:]
+    if "--dry-run-vk" in args:
+        cmd, env = build_vulkan_test_command()
+        prefix = (
+            f"VK_DRIVER_FILES={shlex.quote(env['VK_DRIVER_FILES'])} "
+            if "VK_DRIVER_FILES" in env
+            else ""
+        )
+        print(f"{prefix}{shlex.join(cmd)}")
+        return 0
+    if "--dry-run" in args:
         cfg = LauncherConfig.load()
         print(shlex.join(build_command(cfg)))
         return 0
