@@ -22,7 +22,6 @@ impl Recording<'_> {
     /// title's depth and motion textures and the upscale's constants feed
     /// the next present once the list has run (see `frame_generation_inputs`;
     /// here with the host list in hand, as xmem records). Nothing when off.
-    #[cfg(feature = "diagnostics")]
     pub fn frame_generation_inputs(&self, depth: This, motion: This, frame: FrameInputs) {
         if !crate::framegen::enabled() {
             return;
@@ -105,10 +104,9 @@ pub struct FrameInputs {
     pub motion_desc: [u32; 8],
 }
 
-/// Turns on AMD frame generation for upscaled frames (diagnostics) with
+/// Turns on AMD frame generation for upscaled frames with
 /// `amd_fidelityfx_framegeneration_dx12.dll` from `dir`: the presenter's
 /// swap chain becomes its proxy. The DLL's path, or why not.
-#[cfg(feature = "diagnostics")]
 pub fn use_frame_generation(dir: &std::path::Path, ml: bool) -> Result<String, String> {
     crate::framegen::load(dir, ml)
 }
@@ -116,7 +114,6 @@ pub fn use_frame_generation(dir: &std::path::Path, ml: bool) -> Result<String, S
 /// At a host upscale recorded into the title list `list`: its depth and
 /// motion textures (title resources) and constants feed frame generation
 /// for the next present, once the list has run. Nothing when it is off.
-#[cfg(feature = "diagnostics")]
 pub fn frame_generation_inputs(list: This, depth: This, motion: This, frame: FrameInputs) {
     if !crate::framegen::enabled() {
         return;

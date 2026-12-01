@@ -213,7 +213,6 @@ struct CpuClock {
 /// Frames on the screen so far, frame generation's included (`None` when it
 /// is off): for the panel's displayed rate beside the real one.
 fn shown_total() -> Option<u64> {
-    #[cfg(feature = "diagnostics")]
     if crate::framegen::enabled() {
         return Some(crate::framegen::shown_total());
     }

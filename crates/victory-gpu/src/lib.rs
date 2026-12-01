@@ -41,7 +41,7 @@ pub(crate) mod fence;
 pub mod frame;
 // Ported from Valhalla (30.11.2026): only the analytical frame generation is wired in;
 // the separate UI layer and the camera of mode 4 (draw.rs hooks in Valhalla) are not.
-#[cfg(feature = "diagnostics")]
+#[cfg(windows)]
 #[allow(dead_code)]
 mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]

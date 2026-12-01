@@ -5015,7 +5015,6 @@ impl State {
     /// Frame generation: at a full-screen draw that lays the UI layer over
     /// the frame ([`crate::pipeline::host::HostPipeline::over`]), the target
     /// as it is before it ([`crate::framegen::keep_before_ui`]).
-    #[cfg(feature = "diagnostics")]
     fn keep_frame_before_ui(&self, list: &HostList) {
         const COPY_SOURCE: u32 = 0x800;
         if !crate::framegen::enabled() || self.targets.len() != 1 {
@@ -5036,7 +5035,6 @@ impl State {
     /// Frame generation: the UI layer that draw lays over the frame goes to
     /// the proxy swap chain instead ([`crate::framegen::keep_ui_layer`]);
     /// true if the draw is to be left out.
-    #[cfg(feature = "diagnostics")]
     fn ui_layer_to_proxy(&self, list: &HostList) -> bool {
         const SHADER_READ: u32 = 0x40 | 0x80;
         if !crate::framegen::enabled() || self.targets.len() != 1 {
@@ -5088,7 +5086,6 @@ impl State {
         // Frame generation (from Valhalla): the frame as it is before the
         // title's UI layer, and the layer itself for the proxy swap chain
         // (the draw is then left out): no smeared phone or minimap.
-        #[cfg(feature = "diagnostics")]
         if vertices == 3 && instances == 1 {
             self.keep_frame_before_ui(list);
             if self.ui_layer_to_proxy(list) {

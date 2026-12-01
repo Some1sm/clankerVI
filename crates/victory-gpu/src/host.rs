@@ -4746,7 +4746,6 @@ impl HostList {
     /// As [`HostList::settle`], but the barrier is returned instead of
     /// recorded, for a caller that batches its barriers (frame generation,
     /// `crate::framegen`; as Valhalla's `move_texture`).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn move_texture(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
@@ -6996,7 +6995,6 @@ struct Presenter {
     panel: panel::Panel,
     /// AMD frame generation, when on: `swap_chain` is then its proxy
     /// (`crate::framegen`, ported from Valhalla).
-    #[cfg(feature = "diagnostics")]
     framegen: Option<crate::framegen::Presentation>,
 }
 
@@ -7512,7 +7510,6 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.disable(&p.swap_chain);
             }
@@ -7715,13 +7712,10 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             // Frame generation's HUD-less colour: the frame before the panel.
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.keep_hudless(&self.device, copy, &back, [width, height]);
             }
             p.panel.draw(self, copy, &back, (width, height), format);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
@@ -7742,13 +7736,10 @@ impl Host {
             }
             // Frame generation reads the last submitted upscale's depth and
             // motion in this list, before the present inserts its frames.
-            #[cfg(feature = "diagnostics")]
             let generated = match &mut p.framegen {
                 Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
                 None => false,
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let generated = false;
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -7776,11 +7767,9 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             // The proxy paces generated frames against the display.
             let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.count_shown(&p.swap_chain);
             }
-            #[cfg(feature = "diagnostics")]
             if generated && let Some(fg) = &mut p.framegen {
                 if status.is_ok() {
                     fg.presented(&p.swap_chain, frame);
@@ -7832,7 +7821,6 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            #[cfg(feature = "diagnostics")]
             let (swap_chain, framegen) = match crate::framegen::enabled()
                 .then(|| crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc))
                 .flatten()
@@ -7845,10 +7833,6 @@ impl Host {
                     None,
                 ),
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -7864,7 +7848,6 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
-                #[cfg(feature = "diagnostics")]
                 framegen,
             })
         }

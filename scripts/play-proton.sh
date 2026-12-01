@@ -10,10 +10,10 @@
 #   --exe <path>         Path to title executable (Linux path; converted to Z:\...)
 #   --res WxH            Output resolution (e.g. 1920x1080, 2560x1440; default: 1920x1080)
 #   --fsr                Enable PC AMD FidelityFX upscaler (VICTORY_UPSCALER=7)
-#   --fg                 Enable AMD FidelityFX frame generation (diag build; implies --fsr)
+#   --fg                 Enable AMD FidelityFX frame generation (implies --fsr)
 #   --safe               Disable aggressive async/stand-in overrides for debugging
 #   --raytracing         Enable ray-traced indirect light (VICTORY_BVH_BUILDER=1, VKD3D_CONFIG+=dxr)
-#   --build diag|release Which victory.exe build to run (default: diag if present, else release)
+#   --build diag|release Which victory.exe build to run (default: release if present, else diag)
 #   --console x|s        Console profile: series-x (default) or series-s
 #   --dry-run            Prepare and bind imports only (omit --execute)
 #   --proton <path>      Explicit path to Proton's `proton` executable
@@ -167,10 +167,10 @@ to_win_path() {
 }
 
 if [[ -z "$BUILD" ]]; then
-    if [[ -f "$ROOT/target/diag/victory.exe" ]]; then
-        BUILD="diag"
-    else
+    if [[ -f "$ROOT/target/release/victory.exe" ]]; then
         BUILD="release"
+    else
+        BUILD="diag"
     fi
 fi
 VICTORY_EXE="$ROOT/target/$BUILD/victory.exe"
