@@ -226,10 +226,22 @@ pub(super) fn jobs() -> usize {
 }
 
 pub(super) fn warm() -> io::Result<()> {
+    let is_on = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+    };
+    if is_on("VICTORY_WARM_SKIP") {
+        tracing::info!("VICTORY_WARM_SKIP=1: skipping synchronous pipeline pre-warm");
+        return Ok(());
+    }
     let jobs = jobs();
-    let status = std::process::Command::new(std::env::current_exe()?)
-        .args(["warm", "--jobs", &jobs.to_string()])
-        .status()?;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["warm", "--jobs", &jobs.to_string()]);
+    if is_on("VICTORY_WARM_USED") {
+        cmd.arg("--used");
+    }
+    let status = cmd.status()?;
     if status.success() {
         Ok(())
     } else {

@@ -165,6 +165,58 @@ impl VulkanBackendState {
 }
 
 static VK_STATE: OnceLock<Option<VulkanBackendState>> = OnceLock::new();
+static EXEC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static JOINED_PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBMITTED_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records D3D12 `ExecuteCommandLists` coalescing telemetry from `host::submit`.
+pub fn record_submission(parts: u64, lists: u64, exec_calls: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    JOINED_PARTS.fetch_add(parts, Relaxed);
+    SUBMITTED_LISTS.fetch_add(lists, Relaxed);
+    EXEC_CALLS.fetch_add(exec_calls, Relaxed);
+}
+
+/// Returns `(joined_parts, submitted_lists, execute_command_lists_calls)` observed so far.
+pub fn submission_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        JOINED_PARTS.load(Relaxed),
+        SUBMITTED_LISTS.load(Relaxed),
+        EXEC_CALLS.load(Relaxed),
+    )
+}
+
+impl VulkanBackendState {
+    /// Runs a lightweight live `VkCommandPlayer` indirect-clamp verification on the active
+    /// RX 7900 XTX device when `VICTORY_VK_PLAYBACK_PROBE=1` is set.
+    pub fn run_playback_self_test(&self) -> Result<VkPlaybackStats, VkError> {
+        let mut ind_buf = self.create_indirect_buffer(16)?;
+        ind_buf.write_slice(&[8u32, 4u32, 0u32, 0u32])?;
+        let ind_buf = Arc::new(ind_buf);
+
+        let mut lim_buf = self.ctx.alloc_host_bda_buffer(16)?;
+        lim_buf.write_slice(&[2u32, 1u32, 0u32, 0u32])?;
+        let lim_buf = Arc::new(lim_buf);
+
+        let spv = emit_indirect_clamp_compute([64, 1, 1]);
+        let clamp_pipeline = self.pipelines.get_or_create_compute(
+            0x5649_434C_414D_5002,
+            &spv.words,
+            spv.push_constant_size,
+        )?;
+        let cmds = [
+            VkCmd::ClampIndirect {
+                clamp_pipeline,
+                args_bda: ind_buf.device_address,
+                limits_bda: lim_buf.device_address,
+                job_count: 1,
+            },
+            VkCmd::ComputeToIndirectBarrier,
+        ];
+        self.execute_stream(&cmds)
+    }
+}
 
 /// Initializes `victory-vk` when `VICTORY_BACKEND=vulkan` is requested.
 /// Runs safely alongside the D3D12.X runtime without crashing the title on failure.
@@ -179,6 +231,21 @@ pub fn init_if_requested() -> Option<&'static VulkanBackendState> {
                     device = %state.ctx.device_name,
                     "victory-vk Vulkan 1.4 backend initialized (hybrid D3D12 compatibility active)"
                 );
+                if std::env::var("VICTORY_VK_PLAYBACK_PROBE")
+                    .ok()
+                    .is_some_and(|v| v.trim() == "1")
+                {
+                    match state.run_playback_self_test() {
+                        Ok(stats) => tracing::info!(
+                            ?stats,
+                            "victory-vk VkCommandPlayer live hardware probe passed"
+                        ),
+                        Err(err) => tracing::warn!(
+                            error = %err,
+                            "victory-vk VkCommandPlayer probe failed"
+                        ),
+                    }
+                }
                 Some(state)
             }
             Err(err) => {

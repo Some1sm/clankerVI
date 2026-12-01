@@ -2802,8 +2802,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// front of the first ([`refresh_front`], without which a later part's title
 /// bytes under an earlier part's declared writes would go missing).
 ///
-/// Defaults to `(8, 48)`; override with `VICTORY_JOINS=parts,lists` (e.g.
-/// `24,128` for wider batches, `0,0` to disable).
+/// Defaults to `(24, 128)`; override with `VICTORY_JOINS=parts,lists` (e.g.
+/// `8,48` for narrower batches, `0,0` to disable).
 pub(crate) fn joins() -> (usize, usize) {
     static JOINS: OnceLock<(usize, usize)> = OnceLock::new();
     *JOINS.get_or_init(|| {
@@ -2813,7 +2813,18 @@ pub(crate) fn joins() -> (usize, usize) {
                 let (p, l) = v.trim().split_once(',')?;
                 Some((p.trim().parse().ok()?, l.trim().parse().ok()?))
             })
-            .unwrap_or((8, 48))
+            .unwrap_or((24, 128))
+    })
+}
+
+/// Whether joined parts without intermediate CPU waits are coalesced into a single
+/// `ExecuteCommandLists` call (`VICTORY_COALESCE_EXECUTE=0` keeps per-part calls).
+fn coalesce_execute() -> bool {
+    static COALESCE: OnceLock<bool> = OnceLock::new();
+    *COALESCE.get_or_init(|| {
+        std::env::var("VICTORY_COALESCE_EXECUTE")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
     })
 }
 
@@ -4142,16 +4153,30 @@ impl Host {
                 .iter()
                 .filter_map(|&n| firsts.get(n).copied())
                 .collect();
+            let exec_calls = if coalesce_execute() || cuts.is_empty() {
+                1u64
+            } else {
+                (cuts.len() + 1) as u64
+            };
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 image_fence::sending(*submitted);
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                if exec_calls == 1 {
+                    self.queue.ExecuteCommandLists(&lists);
+                } else {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            crate::vk_backend::record_submission(
+                1 + parts.len() as u64,
+                lists.len() as u64,
+                exec_calls,
+            );
             #[cfg(feature = "diagnostics")]
             spans::sent();
             #[cfg(feature = "diagnostics")]

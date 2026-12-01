@@ -793,7 +793,7 @@ const FORCED: usize = 9;
 const JOINED: usize = 10;
 
 /// How many submissions may be in the line when a submit call returns.
-const RUNS_MOST: usize = 64;
+const RUNS_MOST: usize = 96;
 
 /// How many presents may be in the line when a present call returns (2 lets the
 /// title's CPU thread overlap recording frame N+1 while sender presents frame N;
