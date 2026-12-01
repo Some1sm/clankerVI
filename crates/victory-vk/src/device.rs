@@ -63,6 +63,16 @@ impl VkDeviceContext {
     /// Creates a Vulkan 1.4 context targeting the preferred discrete GPU (or first compute-capable GPU)
     /// with `bufferDeviceAddress`, `timelineSemaphore`, `synchronization2`, and `dynamicRendering`.
     pub fn new_compute_only() -> Result<Arc<Self>, VkError> {
+        Self::new_internal(false)
+    }
+
+    /// Initializes Vulkan 1.4 with WSI extensions (`VK_KHR_surface` + platform surface +
+    /// `VK_KHR_swapchain`) when available, falling back cleanly to `new_compute_only()` on headless ICDs.
+    pub fn new_with_wsi() -> Result<Arc<Self>, VkError> {
+        Self::new_internal(true).or_else(|_| Self::new_internal(false))
+    }
+
+    fn new_internal(enable_wsi: bool) -> Result<Arc<Self>, VkError> {
         let loader = VulkanLoader::open().map_err(VkError::Loader)?;
 
         let enum_ver: PFN_vkEnumerateInstanceVersion = unsafe {
@@ -96,6 +106,13 @@ impl VkDeviceContext {
             engineVersion: 1,
             apiVersion: VK_API_VERSION_1_4,
         };
+        #[cfg(windows)]
+        let inst_exts: [*const i8; 2] = [
+            c"VK_KHR_surface".as_ptr(),
+            c"VK_KHR_win32_surface".as_ptr(),
+        ];
+        #[cfg(not(windows))]
+        let inst_exts: [*const i8; 1] = [c"VK_KHR_surface".as_ptr()];
         let inst_ci = VkInstanceCreateInfo {
             sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             pNext: null(),
@@ -103,8 +120,8 @@ impl VkDeviceContext {
             pApplicationInfo: &app_info,
             enabledLayerCount: 0,
             ppEnabledLayerNames: null(),
-            enabledExtensionCount: 0,
-            ppEnabledExtensionNames: null(),
+            enabledExtensionCount: if enable_wsi { inst_exts.len() as u32 } else { 0 },
+            ppEnabledExtensionNames: if enable_wsi { inst_exts.as_ptr() } else { null() },
         };
         let mut instance: VkInstance = null_mut();
         vk_check(
@@ -117,7 +134,7 @@ impl VkDeviceContext {
                 .instance_fn(instance, c"vkDestroyInstance")
                 .map_err(VkError::Loader)?
         };
-        let res = Self::init_with_instance(loader, instance, destroy_instance);
+        let res = Self::init_with_instance(loader, instance, destroy_instance, enable_wsi);
         if res.is_err() {
             unsafe { destroy_instance(instance, null()) };
         }
@@ -128,6 +145,7 @@ impl VkDeviceContext {
         loader: VulkanLoader,
         instance: VkInstance,
         destroy_instance: PFN_vkDestroyInstance,
+        enable_wsi: bool,
     ) -> Result<Arc<Self>, VkError> {
         let enum_phys: PFN_vkEnumeratePhysicalDevices = unsafe {
             loader
@@ -250,6 +268,7 @@ impl VkDeviceContext {
             queueCount: 1,
             pQueuePriorities: &prio,
         };
+        let dev_exts: [*const i8; 1] = [c"VK_KHR_swapchain".as_ptr()];
         let dev_ci = VkDeviceCreateInfo {
             sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             pNext: (&mut feat12 as *mut VkPhysicalDeviceVulkan12Features).cast::<c_void>(),
@@ -258,8 +277,8 @@ impl VkDeviceContext {
             pQueueCreateInfos: &q_ci,
             enabledLayerCount: 0,
             ppEnabledLayerNames: null(),
-            enabledExtensionCount: 0,
-            ppEnabledExtensionNames: null(),
+            enabledExtensionCount: if enable_wsi { dev_exts.len() as u32 } else { 0 },
+            ppEnabledExtensionNames: if enable_wsi { dev_exts.as_ptr() } else { null() },
             pEnabledFeatures: null(),
         };
 

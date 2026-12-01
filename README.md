@@ -34,16 +34,17 @@ Measured at **2560x1440** (Series X profile, FSR `3.1.6` scale `0.50`, `VICTORY_
   - Indirect clamping compute batches doubled (`JOBS=512` in [crates/victory-gpu/src/indirect/batch.rs](crates/victory-gpu/src/indirect/batch.rs)); parallel warm jobs clamped to `2..=10` ([crates/victory-gpu/src/pipeline/prepared.rs](crates/victory-gpu/src/pipeline/prepared.rs)).
 - **F3 HUD Overlay (`RT:` Badge)**: [crates/victory-gpu/src/host/panel.rs](crates/victory-gpu/src/host/panel.rs) shows `RT:ON (HW)`, `RT:ON`, or `RT:OFF` (`RT:HW`/`ON`/`OFF` in compact mode) directly next to `FG:`.
 
-### Phase 4: Direct Vulkan 1.4 (`victory-vk`) & RDNA2 → SPIR-V 1.6 Compiler (Milestones 1–7)
-- **`crates/victory-vk`** *(zero external runtime crates)*:
-  - Dynamic Vulkan 1.4 C ABI loader (`ffi.rs`: `libvulkan.so.1` / `vulkan-1.dll`), `VkDeviceContext` (`timelineSemaphore`, `bufferDeviceAddress`, `synchronization2`, `dynamicRendering`, descriptor indexing), and persistently mapped `BdaBuffer` (`device.rs`).
-  - Lock-free `ThreadCommandPool` (`pool.rs`) & `VkCommandEncoder` + `VkPipelineCache` (`encoder.rs`) with `draw_indirect`, `draw_indexed_indirect`, `dispatch_indirect`, `bind_index_buffer`, `copy_buffer`, and `compute_to_indirect_barrier()`.
-  - `RenderTarget` + `GraphicsPipeline` (`render.rs`), `BindlessHeap` (`descriptors.rs`), and live `VkSwapchain` (`VK_KHR_swapchain` WSI images, views, and binary sync semaphores in `swapchain.rs`).
-- **`crates/victory-shader/src/spirv/`** *(zero external crates)*:
-  - SPIR-V 1.6 module builder (`builder.rs`) with `PhysicalStorageBuffer64`, entry-block `Function` register variables, structured `OpSelectionMerge`/`OpLoopMerge` CFG, `Workgroup` LDS, `OpControlBarrier`, `OpAtomic*`, `OpGroupNonUniformBroadcastFirst`, and `GLSL.std.450` math/half-float packing.
-  - Direct GFX10/RDNA2 → SPIR-V 1.6 compiler (`mod.rs`, `ir_bridge.rs`) supporting loops/branches, LDS + barriers, global atomics, inline `image_bvh64_intersect_ray` → `RADV.bvh64`, native `emit_indirect_clamp_compute`, and BDA vertex/fragment emitters (`graphics.rs`), validated via `spirv-val --target-env vulkan1.4`.
-  - Benchmarked live on RX 7900 XTX (`rdna2_compiler_suite`): compiles compute kernels in **~106 µs** and executes 1M FMA elements in **0.33 ms** (`10,000` parallel draws recorded across 4 threads in `1.1–4.9 ms`).
-- **Scope Note**: The D3D12/`vkd3d-proton` runtime still handles full-game title D3D12 playback today (`VICTORY_BACKEND=vulkan` initializes `victory-vk` alongside D3D12); routing the entire title command stream exclusively through `victory-vk` is ongoing Phase 4 work.
+### Phase 4: Direct Vulkan 1.4 (`victory-vk`), Direct SPIR-V Passthrough & Structured-IR Graphics
+- **Direct SPIR-V 1.6 Passthrough (`vkd3d-proton`)**:
+  - [patches/vkd3d.patch](patches/vkd3d.patch) adds native SPIR-V magic detection (`0x07230203`) inside `vkd3d_shader_compile_dxbc`, extracting `LocalSize` and feature metadata without invoking `dxil-spirv`.
+  - Opt-in `VICTORY_DIRECT_SPIRV=1` integration in [crates/victory-shader/src/spirv/ir_bridge.rs](crates/victory-shader/src/spirv/ir_bridge.rs), [crates/victory-gpu/src/pipeline.rs](crates/victory-gpu/src/pipeline.rs), and [crates/victory-gpu/src/pipeline/host.rs](crates/victory-gpu/src/pipeline/host.rs) compiles self-contained compute shaders directly (`used.is_empty()`) and falls back transparently to DXIL if declined.
+- **Structured-IR → SPIR-V 1.6 for Graphics & Bindless Textures (`crates/victory-shader/src/spirv/graphics.rs`)**:
+  - Added `emit_graphics_from_ir` / `emit_graphics_from_words` lowering `crate::ir::Program` + `crate::structure::Structured` (`Fields::Vintrp`, `Fields::Exp` incl. `compr` FP16 unpack, `Fields::Buffer`, `Fields::Image` `BindlessHeap` + `RADV.bvh64`, `Fields::Flat`, `Fields::Smem`, `Fields::Sop`, `Fields::Valu`, `Fields::Ds`), plus `emit_textured_bda_vertex_shader` and `emit_bindless_textured_fragment_shader`.
+  - Validated via `spirv-val --target-env vulkan1.4` (`283 passed; 0 failed; 2 ignored` in `cargo test -p victory-shader --lib`).
+- **`victory-vk` Full Command-Stream Playback (`crates/victory-vk`)** *(zero external runtime crates)*:
+  - `VkDeviceContext::new_with_wsi()` (`device.rs`), `DepthTarget::new_d32f` + `SampledTexture::new_rgba8` + `GraphicsPipelineDesc` + `cmd_begin_rendering_mrt` (`render.rs`), `BindlessHeap` (`descriptors.rs`), `VkCommandEncoder` + `VkPipelineCache` (`encoder.rs`), `VkSwapchain` (`swapchain.rs`), and `VkResourceRegistry` / `VkCmd` / `VkCommandPlayer` (`playback.rs`) wired into [crates/victory-gpu/src/vk_backend.rs](crates/victory-gpu/src/vk_backend.rs).
+  - Verified live on **AMD Radeon RX 7900 XTX** (`13 passed; 0 failed` across all 7 `victory-vk` integration suites): `rdna2_compiler_suite` (**105.0 µs** compile, **0.34 ms** 1M FMA), `direct_executor` (10,000 draws in **1.28 ms**), `indirect_clamp`, `hw_bvh64`, and `gameplay_playback` (end-to-end Structured-IR RDNA2 VS + bindless texture upload + SPIR-V indirect clamp + 2-MRT & `D32_SFLOAT` depth occlusion pass on hardware).
+- **Scope Note**: In full GTA 6 gameplay, `victory-gpu` still relies on the D3D12/`vkd3d-proton` runtime (`109k+` lines) for full title command lists (`VICTORY_BACKEND=vulkan` initializes `victory-vk` alongside D3D12, and title compute shaders carrying D3D12 resource tables fall back to DXIL cleanly); all 13 `victory-vk` + Structured-IR graphics/bindless/MRT/depth/indirect tests execute end-to-end natively on RX 7900 XTX silicon.
 
 ## Quick Start (NixOS / Proton)
 
@@ -110,6 +111,7 @@ Place user-supplied DLLs under `$VICTORY_XMEM_DIR/dlls/` (default `~/.cache/vict
 | `VICTORY_WARM_JOBS` | Parallel `victory.exe warm` cache worker count (default `2..=10`) |
 | `VICTORY_KEYS` | Timed auto key presses after boot (e.g. `20:Enter,25:Enter,30:Enter`) |
 | `VICTORY_BACKEND` | `d3d12` (default) or `vulkan` (initializes `victory-vk` Vulkan 1.4 backend alongside runtime) |
+| `VICTORY_DIRECT_SPIRV` | `0` (default) or `1` (pass self-contained RDNA2 → SPIR-V 1.6 compute modules straight through patched `vkd3d-proton`, falling back to DXIL) |
 | `VICTORY_VRAM_ROOM_MB` | Explicit VRAM budget passed to `um/residency.rs` (`14336`, `16384`, `18432`, or unset/`Auto`) |
 | `VICTORY_D3D12_ADAPTER` | Preferred GPU substring (e.g. `7900 XTX`) |
 | `VICTORY_LOG` | Tracing filter (e.g. `warn,stats=info,victory_gpu::host=info`) |

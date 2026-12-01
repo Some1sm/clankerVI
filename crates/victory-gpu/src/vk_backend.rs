@@ -5,8 +5,9 @@ use std::sync::{Arc, OnceLock};
 use victory_shader::spirv::emit_indirect_clamp_compute;
 use victory_vk::ffi::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 use victory_vk::{
-    BdaBuffer, BindlessHeap, ComputePushConstants, ThreadCommandPool, VkCommandEncoder,
-    VkDeviceContext, VkError, VkPipelineCache,
+    BdaBuffer, BindlessHeap, ComputePushConstants, DepthTarget, RenderTarget, SampledTexture,
+    ThreadCommandPool, VkCmd, VkCommandEncoder, VkCommandPlayer, VkDeviceContext, VkError,
+    VkPipelineCache, VkPlaybackStats, VkResourceRegistry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,8 +31,9 @@ impl GpuBackend {
 
 pub struct VulkanBackendState {
     pub ctx: Arc<VkDeviceContext>,
-    pub heap: BindlessHeap,
+    pub heap: Arc<BindlessHeap>,
     pub pipelines: VkPipelineCache,
+    pub registry: VkResourceRegistry,
     pub hw_bvh64: bool,
 }
 
@@ -109,6 +111,57 @@ impl VulkanBackendState {
         self.ctx.wait_timeline(tv, 5_000_000_000)?;
         Ok(tv)
     }
+
+    /// Creates a `D32_SFLOAT` depth target and registers it against an Xbox GPU VA.
+    pub fn create_depth_target(
+        &self,
+        gpu_va: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<Arc<DepthTarget>, VkError> {
+        let dt = Arc::new(DepthTarget::new_d32f(Arc::clone(&self.ctx), width, height)?);
+        self.registry.register_depth_target(gpu_va, Arc::clone(&dt));
+        Ok(dt)
+    }
+
+    /// Creates an RGBA8 `RenderTarget` and registers it against an Xbox GPU VA.
+    pub fn create_render_target(
+        &self,
+        gpu_va: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<Arc<RenderTarget>, VkError> {
+        let rt = Arc::new(RenderTarget::new_rgba8(Arc::clone(&self.ctx), width, height)?);
+        self.registry.register_render_target(gpu_va, Arc::clone(&rt));
+        Ok(rt)
+    }
+
+    /// Creates a sampled RGBA8 texture, binds its view into `BindlessHeap` at `bindless_slot`,
+    /// and registers it against `gpu_va`.
+    pub fn register_texture_va(
+        &self,
+        gpu_va: u64,
+        width: u32,
+        height: u32,
+        bindless_slot: u32,
+    ) -> Result<Arc<SampledTexture>, VkError> {
+        let tex = Arc::new(SampledTexture::new_rgba8(
+            Arc::clone(&self.ctx),
+            width,
+            height,
+        )?);
+        self.heap.update_sampled_image(bindless_slot, tex.view);
+        self.registry
+            .register_texture(gpu_va, Arc::clone(&tex), bindless_slot);
+        Ok(tex)
+    }
+
+    /// Replays a complete Vulkan 1.4 gameplay command stream (compute, indirect clamp,
+    /// texture upload, MRT + depth `dynamicRendering`, bindless draw, barriers) onto RX 7900 XTX.
+    pub fn execute_stream(&self, cmds: &[VkCmd]) -> Result<VkPlaybackStats, VkError> {
+        let mut player = VkCommandPlayer::new(Arc::clone(&self.ctx), Arc::clone(&self.heap))?;
+        player.execute(cmds)
+    }
 }
 
 static VK_STATE: OnceLock<Option<VulkanBackendState>> = OnceLock::new();
@@ -141,14 +194,16 @@ pub fn get() -> Option<&'static VulkanBackendState> {
 }
 
 fn init_inner() -> Result<VulkanBackendState, victory_vk::VkError> {
-    let ctx = VkDeviceContext::new_compute_only()?;
-    let heap = BindlessHeap::new(Arc::clone(&ctx), 4096, 256)?;
+    let ctx = VkDeviceContext::new_with_wsi()?;
+    let heap = Arc::new(BindlessHeap::new(Arc::clone(&ctx), 4096, 256)?);
     let pipelines = VkPipelineCache::new(Arc::clone(&ctx));
+    let registry = VkResourceRegistry::new();
     let hw_bvh64 = crate::um::card_tests_nodes();
     Ok(VulkanBackendState {
         ctx,
         heap,
         pipelines,
+        registry,
         hw_bvh64,
     })
 }

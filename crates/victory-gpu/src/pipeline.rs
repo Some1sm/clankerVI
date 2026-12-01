@@ -214,6 +214,51 @@ impl Shader {
             })
             .as_ref()
     }
+
+    /// Compiles a self-contained compute shader directly to native SPIR-V 1.6
+    /// when `VICTORY_DIRECT_SPIRV=1` is enabled and the program has no root
+    /// descriptor dependencies that require DXIL root-signature remapping.
+    pub(crate) fn direct_spirv_compute(&self) -> Option<Vec<u8>> {
+        if self.stage != "compute" || !direct_spirv_enabled() {
+            return None;
+        }
+        let c = victory_shader::Container::parse(&self.container).ok()?;
+        let part = c
+            .part(victory_shader::FourCC::DXIL)
+            .or(c.part(victory_shader::FourCC::ACCC))?;
+        let programs = victory_shader::native_programs(part.data).ok()?;
+        let prog = programs
+            .into_iter()
+            .find(|p| p.stage == victory_shader::HwStage::Cs && p.used.is_empty())?;
+        let wg = match &prog.io {
+            victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
+                cs.threads
+            }
+            _ => [64, 1, 1],
+        };
+        let spv = victory_shader::spirv::try_compile_direct_spirv_compute(
+            &prog.code,
+            wg,
+            crate::um::card_tests_nodes(),
+        )?;
+        tracing::info!(
+            hash = %self.hash,
+            spirv_bytes = spv.len(),
+            workgroup = ?wg,
+            "compiled direct RDNA2 -> SPIR-V 1.6 compute module for vkd3d passthrough"
+        );
+        Some(spv)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn direct_spirv_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_DIRECT_SPIRV")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+    })
 }
 
 #[cfg(windows)]

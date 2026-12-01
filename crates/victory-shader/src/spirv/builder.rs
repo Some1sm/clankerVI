@@ -44,6 +44,10 @@ const OP_MEMBER_DECORATE: u16 = 72;
 const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_SAMPLED_IMAGE: u16 = 86;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_FETCH: u16 = 95;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -106,6 +110,7 @@ const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 
@@ -116,6 +121,7 @@ pub const CAP_GROUP_NON_UNIFORM: u32 = 61;
 pub const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 pub const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 pub const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+pub const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
 pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
 pub const ADDR_LOGICAL: u32 = 0;
@@ -142,8 +148,14 @@ pub const DEC_LOCATION: u32 = 30;
 pub const DEC_BINDING: u32 = 33;
 pub const DEC_DESCRIPTOR_SET: u32 = 34;
 pub const DEC_OFFSET: u32 = 35;
+pub const DEC_NON_UNIFORM: u32 = 5300;
+
+pub const DIM_2D: u32 = 1;
+pub const IMAGE_FORMAT_UNKNOWN: u32 = 0;
+pub const IMAGE_OPERANDS_LOD_MASK: u32 = 0x2;
 
 pub const BUILTIN_POSITION: u32 = 0;
+pub const BUILTIN_FRAG_COORD: u32 = 15;
 pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 pub const BUILTIN_VERTEX_INDEX: u32 = 42;
@@ -745,6 +757,56 @@ impl ModuleBuilder {
             &[ty, id, scope, val],
         );
         id
+    }
+
+    pub fn sampled_image(&mut self, sampled_image_ty: Id, image: Id, sampler: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_SAMPLED_IMAGE,
+            &[sampled_image_ty, id, image, sampler],
+        );
+        id
+    }
+
+    pub fn image_sample_implicit_lod(&mut self, result_ty: Id, sampled_image: Id, coord: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+            &[result_ty, id, sampled_image, coord],
+        );
+        id
+    }
+
+    pub fn image_sample_explicit_lod(
+        &mut self,
+        result_ty: Id,
+        sampled_image: Id,
+        coord: Id,
+        lod: Id,
+    ) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+            &[result_ty, id, sampled_image, coord, IMAGE_OPERANDS_LOD_MASK, lod],
+        );
+        id
+    }
+
+    pub fn image_fetch(&mut self, result_ty: Id, image: Id, coord: Id, lod: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.functions,
+            OP_IMAGE_FETCH,
+            &[result_ty, id, image, coord, IMAGE_OPERANDS_LOD_MASK, lod],
+        );
+        id
+    }
+
+    pub fn kill(&mut self) {
+        emit(&mut self.functions, OP_KILL, &[]);
     }
 
     pub fn block(&mut self, label: Id) {

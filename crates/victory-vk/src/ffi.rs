@@ -67,6 +67,7 @@ pub const VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO: VkStructu
 pub const VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO: VkStructureType = 22;
 pub const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO: VkStructureType = 23;
 pub const VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO: VkStructureType = 24;
+pub const VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO: VkStructureType = 25;
 pub const VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO: VkStructureType = 26;
 pub const VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO: VkStructureType = 27;
 pub const VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO: VkStructureType = 28;
@@ -101,6 +102,7 @@ pub const VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO: VkStructureType = 1000314005;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO: VkStructureType = 1000314006;
 pub const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: VkStructureType = 1000001000;
 pub const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: VkStructureType = 1000001001;
+pub const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: VkStructureType = 1000009000;
 
 pub const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 
@@ -125,19 +127,24 @@ pub const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
 
 pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 pub const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
+pub const VK_FORMAT_D32_SFLOAT: u32 = 126;
 pub const VK_IMAGE_TYPE_2D: u32 = 1;
 pub const VK_IMAGE_VIEW_TYPE_2D: u32 = 1;
 pub const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
 pub const VK_SAMPLE_COUNT_1_BIT: VkFlags = 0x0000_0001;
 pub const VK_IMAGE_ASPECT_COLOR_BIT: VkFlags = 0x0000_0001;
+pub const VK_IMAGE_ASPECT_DEPTH_BIT: VkFlags = 0x0000_0002;
 pub const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 pub const VK_IMAGE_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
 pub const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 0x0000_0004;
 pub const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: VkFlags = 0x0000_0010;
+pub const VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: VkFlags = 0x0000_0020;
 pub const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
 pub const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+pub const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
 pub const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 pub const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
+pub const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
 pub const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1000001002;
 pub const VK_COMPONENT_SWIZZLE_IDENTITY: u32 = 0;
 pub const VK_QUEUE_FAMILY_IGNORED: u32 = !0u32;
@@ -158,7 +165,12 @@ pub const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
 pub const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
 pub const VK_POLYGON_MODE_FILL: u32 = 0;
 pub const VK_CULL_MODE_NONE: VkFlags = 0;
+pub const VK_CULL_MODE_BACK_BIT: VkFlags = 0x0000_0002;
 pub const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
+pub const VK_COMPARE_OP_LESS_OR_EQUAL: u32 = 3;
+pub const VK_BLEND_FACTOR_SRC_ALPHA: u32 = 6;
+pub const VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: u32 = 7;
+pub const VK_BLEND_OP_ADD: u32 = 0;
 pub const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
 pub const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
 pub const VK_COLOR_COMPONENT_RGBA: VkFlags = 0x0000_000F;
@@ -186,6 +198,9 @@ pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x0000_0001;
 
 pub const VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT: VkFlags64 = 0x0000_0001;
 pub const VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT: VkFlags64 = 0x0000_0002;
+pub const VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT: VkFlags64 = 0x0000_0080;
+pub const VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT: VkFlags64 = 0x0000_0100;
+pub const VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT: VkFlags64 = 0x0000_0200;
 pub const VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT: VkFlags64 = 0x0000_0400;
 pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: VkFlags64 = 0x0000_0800;
 pub const VK_PIPELINE_STAGE_2_TRANSFER_BIT: VkFlags64 = 0x0000_1000;
@@ -194,6 +209,8 @@ pub const VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT: VkFlags64 = 0x0000_0001;
 pub const VK_ACCESS_2_SHADER_READ_BIT: VkFlags64 = 0x0000_0020;
 pub const VK_ACCESS_2_SHADER_WRITE_BIT: VkFlags64 = 0x0000_0040;
 pub const VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT: VkFlags64 = 0x0000_0100;
+pub const VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT: VkFlags64 = 0x0000_0200;
+pub const VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: VkFlags64 = 0x0000_0400;
 pub const VK_ACCESS_2_TRANSFER_READ_BIT: VkFlags64 = 0x0000_0800;
 pub const VK_ACCESS_2_TRANSFER_WRITE_BIT: VkFlags64 = 0x0000_1000;
 pub const VK_ACCESS_2_MEMORY_READ_BIT: VkFlags64 = 0x0000_8000;
@@ -854,6 +871,7 @@ pub struct VkPipelineMultisampleStateCreateInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VkPipelineColorBlendAttachmentState {
     pub blendEnable: VkBool32,
     pub srcColorBlendFactor: u32,
@@ -875,6 +893,34 @@ pub struct VkPipelineColorBlendStateCreateInfo {
     pub attachmentCount: u32,
     pub pAttachments: *const VkPipelineColorBlendAttachmentState,
     pub blendConstants: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkStencilOpState {
+    pub failOp: u32,
+    pub passOp: u32,
+    pub depthFailOp: u32,
+    pub compareOp: u32,
+    pub compareMask: u32,
+    pub writeMask: u32,
+    pub reference: u32,
+}
+
+#[repr(C)]
+pub struct VkPipelineDepthStencilStateCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub depthTestEnable: VkBool32,
+    pub depthWriteEnable: VkBool32,
+    pub depthCompareOp: u32,
+    pub depthBoundsTestEnable: VkBool32,
+    pub stencilTestEnable: VkBool32,
+    pub front: VkStencilOpState,
+    pub back: VkStencilOpState,
+    pub minDepthBounds: f32,
+    pub maxDepthBounds: f32,
 }
 
 #[repr(C)]
@@ -1413,6 +1459,14 @@ pub type PFN_vkQueuePresentKHR = unsafe extern "system" fn(
     queue: VkQueue,
     pPresentInfo: *const VkPresentInfoKHR,
 ) -> VkResult;
+pub type PFN_vkCmdCopyBufferToImage = unsafe extern "system" fn(
+    commandBuffer: VkCommandBuffer,
+    srcBuffer: VkBuffer,
+    dstImage: VkImage,
+    dstImageLayout: u32,
+    regionCount: u32,
+    pRegions: *const VkBufferImageCopy,
+);
 pub type PFN_vkCmdCopyImageToBuffer = unsafe extern "system" fn(
     commandBuffer: VkCommandBuffer,
     srcImage: VkImage,
@@ -1646,6 +1700,7 @@ pub struct DeviceFns {
     pub cmd_dispatch_indirect: PFN_vkCmdDispatchIndirect,
     pub cmd_bind_index_buffer: PFN_vkCmdBindIndexBuffer,
     pub cmd_copy_buffer: PFN_vkCmdCopyBuffer,
+    pub cmd_copy_buffer_to_image: PFN_vkCmdCopyBufferToImage,
     pub cmd_copy_image_to_buffer: PFN_vkCmdCopyImageToBuffer,
     pub create_descriptor_set_layout: PFN_vkCreateDescriptorSetLayout,
     pub destroy_descriptor_set_layout: PFN_vkDestroyDescriptorSetLayout,
@@ -1725,6 +1780,7 @@ impl DeviceFns {
             cmd_dispatch_indirect: load!(c"vkCmdDispatchIndirect"),
             cmd_bind_index_buffer: load!(c"vkCmdBindIndexBuffer"),
             cmd_copy_buffer: load!(c"vkCmdCopyBuffer"),
+            cmd_copy_buffer_to_image: load!(c"vkCmdCopyBufferToImage"),
             cmd_copy_image_to_buffer: load!(c"vkCmdCopyImageToBuffer"),
             create_descriptor_set_layout: load!(c"vkCreateDescriptorSetLayout"),
             destroy_descriptor_set_layout: load!(c"vkDestroyDescriptorSetLayout"),

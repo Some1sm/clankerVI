@@ -782,32 +782,58 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
-                ..Default::default()
-            };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                |cache| unsafe {
-                    let local = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        CachedPSO: cache,
-                        ..std::ptr::read(&desc)
-                    };
-                    host.device.CreateComputePipelineState(&local)
-                },
-            );
-            let pso = match made {
-                Ok(pso) => pso,
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline refused");
-                    host.log_messages();
-                    return None;
+            let direct_spv = stages.first().and_then(|(s, _)| s.direct_spirv_compute());
+            let mut direct_pso = None;
+            if let Some(spv_bytes) = direct_spv.as_ref() {
+                let spv_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: spv_bytes.as_ptr().cast(),
+                        BytecodeLength: spv_bytes.len(),
+                    },
+                    ..Default::default()
+                };
+                match unsafe { host.device.CreateComputePipelineState(&spv_desc) } {
+                    Ok(pso) => {
+                        tracing::info!(?shaders, spirv_bytes = spv_bytes.len(), "host compute pipeline via direct SPIR-V passthrough");
+                        direct_pso = Some(pso);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "direct SPIR-V compute passthrough refused by vkd3d; falling back to DXIL");
+                    }
+                }
+            }
+            let pso = if let Some(pso) = direct_pso {
+                pso
+            } else {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: code(0),
+                    ..Default::default()
+                };
+                let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+                let made = super::library::pipeline(
+                    &name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                    // SAFETY: as above.
+                    |cache| unsafe {
+                        let local = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            CachedPSO: cache,
+                            ..std::ptr::read(&desc)
+                        };
+                        host.device.CreateComputePipelineState(&local)
+                    },
+                );
+                match made {
+                    Ok(pso) => pso,
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                        host.log_messages();
+                        return None;
+                    }
                 }
             };
             tracing::info!(?shaders, "host pipeline");

@@ -1,5 +1,59 @@
+diff --git a/libs/vkd3d-shader/vkd3d_shader_main.c b/libs/vkd3d-shader/vkd3d_shader_main.c
+index 449c385..44a9f69 100644
+--- a/libs/vkd3d-shader/vkd3d_shader_main.c
++++ b/libs/vkd3d-shader/vkd3d_shader_main.c
+@@ -209,6 +209,49 @@ int vkd3d_shader_compile_dxbc(const struct vkd3d_shader_code *dxbc,
+     if ((ret = vkd3d_shader_validate_compile_args(compile_args)) < 0)
+         return ret;
+ 
++    /* Direct SPIR-V 1.x passthrough when VIctory supplies native SPIR-V in D3D12_SHADER_BYTECODE. */
++    if (dxbc->code && dxbc->size >= 20 && (dxbc->size & 3) == 0 &&
++            *(const uint32_t *)dxbc->code == SpvMagicNumber)
++    {
++        const uint32_t *words = dxbc->code;
++        size_t total_words = dxbc->size / sizeof(uint32_t);
++        size_t i = 5;
++        void *copy;
++
++        copy = vkd3d_malloc(dxbc->size);
++        if (!copy)
++            return VKD3D_ERROR_OUT_OF_MEMORY;
++        memcpy(copy, dxbc->code, dxbc->size);
++
++        memset(&spirv->meta, 0, sizeof(spirv->meta));
++        spirv->code = copy;
++        spirv->size = dxbc->size;
++
++        while (i < total_words)
++        {
++            unsigned int word_count = (words[i] >> 16) & 0xffff;
++            SpvOp op = words[i] & 0xffff;
++            if (word_count == 0 || i + word_count > total_words)
++                break;
++            if (op == SpvOpExecutionMode && word_count >= 6 && words[i + 2] == SpvExecutionModeLocalSize)
++            {
++                spirv->meta.cs_workgroup_size[0] = (uint16_t)words[i + 3];
++                spirv->meta.cs_workgroup_size[1] = (uint16_t)words[i + 4];
++                spirv->meta.cs_workgroup_size[2] = (uint16_t)words[i + 5];
++            }
++            i += word_count;
++        }
++
++        vkd3d_shader_extract_feature_meta(spirv);
++        spirv->meta.hash = vkd3d_shader_hash(spirv);
++        if (spirv_debug)
++            spirv_debug->debug_entry_point_name = NULL;
++
++        INFO("Passing through pre-compiled SPIR-V module (%zu bytes, hash %016"PRIx64").\n",
++                spirv->size, spirv->meta.hash);
++        return VKD3D_OK;
++    }
++
+     is_dxil = shader_is_dxil(dxbc->code, dxbc->size);
+     /* Shader models 4 through 6.x are handled externally through dxil-spirv. */
+     spirv->meta.hash = 0;
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index 08b9e266..2041ac09 100644
+index 08b9e26..2041ac0 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
 @@ -9225,9 +9225,7 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,

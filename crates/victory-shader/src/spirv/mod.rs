@@ -19,7 +19,15 @@ pub mod builder;
 pub mod graphics;
 pub mod ir_bridge;
 
-pub use ir_bridge::{CompiledSpirvProgram, SpirvCompileTarget, compile_compute_with_hw_bvh64};
+pub use graphics::{
+    GraphicsStage, SpirvGraphicsShader, emit_bda_vertex_shader,
+    emit_bindless_textured_fragment_shader, emit_graphics_from_ir, emit_graphics_from_words,
+    emit_passthrough_fragment_shader, emit_textured_bda_vertex_shader,
+};
+pub use ir_bridge::{
+    CompiledSpirvProgram, SpirvCompileTarget, compile_compute_with_hw_bvh64,
+    try_compile_direct_spirv_compute,
+};
 
 use std::collections::HashMap;
 
@@ -506,35 +514,35 @@ pub fn emit_compute_from_words(
     })
 }
 
-struct Emitter<'a> {
-    b: &'a mut ModuleBuilder,
-    glsl: Id,
-    radv_bvh64: Option<Id>,
-    ty_bool: Id,
-    ty_u32: Id,
-    ty_i32: Id,
-    ty_u64: Id,
-    ty_f32: Id,
-    ty_v2u32: Id,
-    ty_v2f32: Id,
-    ty_v3f32: Id,
-    ty_v4u32: Id,
-    ty_ptr_fn_u32: Id,
-    ty_ptr_psb_u32: Id,
-    ty_ptr_psb_u64: Id,
-    ty_ptr_wg_u32: Option<Id>,
-    var_lds: Option<Id>,
-    c_0_u32: Id,
-    c_1_0_f32: Id,
-    c_32_u64: Id,
-    vcc_var: Id,
-    scc_var: Id,
-    sgpr_vars: HashMap<u8, Id>,
-    vgpr_vars: HashMap<u8, Id>,
+pub(super) struct Emitter<'a> {
+    pub(super) b: &'a mut ModuleBuilder,
+    pub(super) glsl: Id,
+    pub(super) radv_bvh64: Option<Id>,
+    pub(super) ty_bool: Id,
+    pub(super) ty_u32: Id,
+    pub(super) ty_i32: Id,
+    pub(super) ty_u64: Id,
+    pub(super) ty_f32: Id,
+    pub(super) ty_v2u32: Id,
+    pub(super) ty_v2f32: Id,
+    pub(super) ty_v3f32: Id,
+    pub(super) ty_v4u32: Id,
+    pub(super) ty_ptr_fn_u32: Id,
+    pub(super) ty_ptr_psb_u32: Id,
+    pub(super) ty_ptr_psb_u64: Id,
+    pub(super) ty_ptr_wg_u32: Option<Id>,
+    pub(super) var_lds: Option<Id>,
+    pub(super) c_0_u32: Id,
+    pub(super) c_1_0_f32: Id,
+    pub(super) c_32_u64: Id,
+    pub(super) vcc_var: Id,
+    pub(super) scc_var: Id,
+    pub(super) sgpr_vars: HashMap<u8, Id>,
+    pub(super) vgpr_vars: HashMap<u8, Id>,
 }
 
 impl<'a> Emitter<'a> {
-    fn sgpr_var(&mut self, code: u8) -> Id {
+    pub(super) fn sgpr_var(&mut self, code: u8) -> Id {
         if let Some(&v) = self.sgpr_vars.get(&code) {
             return v;
         }
@@ -543,7 +551,7 @@ impl<'a> Emitter<'a> {
         v
     }
 
-    fn vgpr_var(&mut self, reg: u8) -> Id {
+    pub(super) fn vgpr_var(&mut self, reg: u8) -> Id {
         if let Some(&v) = self.vgpr_vars.get(&reg) {
             return v;
         }
@@ -552,23 +560,23 @@ impl<'a> Emitter<'a> {
         v
     }
 
-    fn read_scc(&mut self) -> Id {
+    pub(super) fn read_scc(&mut self) -> Id {
         self.b.load(self.ty_bool, self.scc_var)
     }
 
-    fn write_scc(&mut self, val: Id) {
+    pub(super) fn write_scc(&mut self, val: Id) {
         self.b.store(self.scc_var, val);
     }
 
-    fn read_vcc(&mut self) -> Id {
+    pub(super) fn read_vcc(&mut self) -> Id {
         self.b.load(self.ty_bool, self.vcc_var)
     }
 
-    fn write_vcc(&mut self, val: Id) {
+    pub(super) fn write_vcc(&mut self, val: Id) {
         self.b.store(self.vcc_var, val);
     }
 
-    fn read_u32(&mut self, offset: usize, op: Operand) -> Result<Id, ShaderError> {
+    pub(super) fn read_u32(&mut self, offset: usize, op: Operand) -> Result<Id, ShaderError> {
         match op {
             Operand::Const(code) => {
                 if code == 251 {
@@ -603,7 +611,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn read_f32(&mut self, offset: usize, op: Operand, abs: bool, neg: bool) -> Result<Id, ShaderError> {
+    pub(super) fn read_f32(&mut self, offset: usize, op: Operand, abs: bool, neg: bool) -> Result<Id, ShaderError> {
         let bits = self.read_u32(offset, op)?;
         let mut val = self.b.bitcast(self.ty_f32, bits);
         if abs {
@@ -617,7 +625,7 @@ impl<'a> Emitter<'a> {
         Ok(val)
     }
 
-    fn read_u64(&mut self, offset: usize, op: Operand) -> Result<Id, ShaderError> {
+    pub(super) fn read_u64(&mut self, offset: usize, op: Operand) -> Result<Id, ShaderError> {
         match op {
             Operand::Scalar { code, .. } => {
                 if code == NULL {
@@ -662,7 +670,7 @@ impl<'a> Emitter<'a> {
         self.b.binop(BinOp::Or, self.ty_u64, lo64, shifted)
     }
 
-    fn write_u32(&mut self, offset: usize, dst: Operand, val: Id) -> Result<(), ShaderError> {
+    pub(super) fn write_u32(&mut self, offset: usize, dst: Operand, val: Id) -> Result<(), ShaderError> {
         match dst {
             Operand::Scalar { code, .. } => {
                 if code != NULL {
@@ -711,7 +719,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn write_f32(&mut self, offset: usize, dst: Operand, val: Id) -> Result<(), ShaderError> {
+    pub(super) fn write_f32(&mut self, offset: usize, dst: Operand, val: Id) -> Result<(), ShaderError> {
         let bits = self.b.bitcast(self.ty_u32, val);
         self.write_u32(offset, dst, bits)
     }
@@ -721,7 +729,7 @@ impl<'a> Emitter<'a> {
         self.write_scc(nz);
     }
 
-    fn emit_sop(
+    pub(super) fn emit_sop(
         &mut self,
         offset: usize,
         name: &str,
@@ -880,7 +888,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_smem(
+    pub(super) fn emit_smem(
         &mut self,
         offset: usize,
         name: &str,
@@ -941,7 +949,7 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    fn emit_valu(&mut self, offset: usize, name: &str, v: &Valu) -> Result<(), ShaderError> {
+    pub(super) fn emit_valu(&mut self, offset: usize, name: &str, v: &Valu) -> Result<(), ShaderError> {
         if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
             return Ok(());
         }
@@ -1235,7 +1243,7 @@ impl<'a> Emitter<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_ds(
+    pub(super) fn emit_ds(
         &mut self,
         offset: usize,
         name: &str,
@@ -1326,7 +1334,7 @@ impl<'a> Emitter<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_global(
+    pub(super) fn emit_global(
         &mut self,
         offset: usize,
         name: &str,
@@ -1475,7 +1483,7 @@ impl<'a> Emitter<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_image(
+    pub(super) fn emit_image(
         &mut self,
         offset: usize,
         name: &str,

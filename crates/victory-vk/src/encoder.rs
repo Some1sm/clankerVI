@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::VkError;
 use crate::compute::{ComputePipeline, ComputePushConstants};
+use crate::descriptors::BindlessHeap;
 use crate::device::{BdaBuffer, VkDeviceContext};
 use crate::ffi::{
     VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -14,7 +15,10 @@ use crate::ffi::{
     VkMemoryBarrier2,
 };
 use crate::pool::ThreadCommandPool;
-use crate::render::{GraphicsPipeline, RenderTarget};
+use crate::render::{
+    DepthTarget, GraphicsPipeline, GraphicsPipelineDesc, RenderTarget, SampledTexture,
+    cmd_begin_rendering_mrt, cmd_end_rendering_any,
+};
 
 /// Thread-safe pipeline cache keyed by 64-bit SPIR-V/program hash.
 pub struct VkPipelineCache {
@@ -72,6 +76,26 @@ impl VkPipelineCache {
         Ok(Arc::clone(w.entry(key).or_insert(created)))
     }
 
+    pub fn get_or_create_graphics_desc(
+        &self,
+        key: u64,
+        vs_words: &[u32],
+        fs_words: &[u32],
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> Result<Arc<GraphicsPipeline>, VkError> {
+        if let Some(p) = self.graphics.read().unwrap().get(&key) {
+            return Ok(Arc::clone(p));
+        }
+        let created = Arc::new(GraphicsPipeline::from_desc(
+            Arc::clone(&self.ctx),
+            vs_words,
+            fs_words,
+            desc,
+        )?);
+        let mut w = self.graphics.write().unwrap();
+        Ok(Arc::clone(w.entry(key).or_insert(created)))
+    }
+
     pub fn counts(&self) -> (usize, usize) {
         (
             self.compute.read().unwrap().len(),
@@ -122,6 +146,72 @@ impl VkCommandEncoder {
             .active
             .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
         target.cmd_begin_rendering(cmd, clear_rgba);
+        Ok(())
+    }
+
+    pub fn begin_rendering_mrt(
+        &mut self,
+        width: u32,
+        height: u32,
+        color_attachments: &[(&RenderTarget, [f32; 4])],
+        depth: Option<(&DepthTarget, f32)>,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        cmd_begin_rendering_mrt(&self.ctx, cmd, width, height, color_attachments, depth);
+        Ok(())
+    }
+
+    pub fn end_rendering_any(&mut self) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        cmd_end_rendering_any(&self.ctx, cmd);
+        Ok(())
+    }
+
+    pub fn bind_bindless_graphics(
+        &mut self,
+        pipeline: &GraphicsPipeline,
+        heap: &BindlessHeap,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        pipeline.cmd_bind_descriptor_set(cmd, heap.set);
+        Ok(())
+    }
+
+    pub fn upload_texture(
+        &mut self,
+        texture: &SampledTexture,
+        staging: &BdaBuffer,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        texture.cmd_upload_from_buffer(cmd, staging);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_render_target(
+        &mut self,
+        target: &RenderTarget,
+        old_layout: u32,
+        new_layout: u32,
+        src_stage: u64,
+        src_access: u64,
+        dst_stage: u64,
+        dst_access: u64,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        target.cmd_transition(
+            cmd, old_layout, new_layout, src_stage, src_access, dst_stage, dst_access,
+        );
         Ok(())
     }
 
@@ -303,6 +393,18 @@ impl VkCommandEncoder {
             size,
         };
         unsafe { (self.ctx.fns.cmd_copy_buffer)(cmd, src.buffer, dst.buffer, 1, &region) };
+        Ok(())
+    }
+
+    pub fn copy_render_target_to_buffer(
+        &mut self,
+        target: &RenderTarget,
+        dst: &BdaBuffer,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        target.cmd_copy_to_buffer(cmd, dst);
         Ok(())
     }
 

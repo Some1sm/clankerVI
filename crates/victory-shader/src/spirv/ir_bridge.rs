@@ -60,6 +60,24 @@ pub fn compile_compute_with_hw_bvh64(
     })
 }
 
+/// Attempts direct RDNA2/GFX10 -> SPIR-V 1.6 compilation from raw little-endian instruction
+/// bytes for passthrough into patched `vkd3d-proton`, returning `None` on unsupported opcodes.
+pub fn try_compile_direct_spirv_compute(
+    gfx10_bytes: &[u8],
+    workgroup_size: [u32; 3],
+    hw_bvh64: bool,
+) -> Option<Vec<u8>> {
+    if gfx10_bytes.len() < 4 || gfx10_bytes.len() % 4 != 0 {
+        return None;
+    }
+    let words: Vec<u32> = gfx10_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let compiled = compile_compute_with_hw_bvh64(&words, workgroup_size, hw_bvh64).ok()?;
+    Some(compiled.as_bytes().to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
