@@ -16,6 +16,7 @@
 //! Initial VGPR `v0` holds `gl_GlobalInvocationID.x`.
 
 pub mod builder;
+pub mod graphics;
 
 use std::collections::HashMap;
 
@@ -23,9 +24,9 @@ use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand, Valu, decode};
 use builder::{
     ADDR_PHYSICAL_STORAGE_BUFFER64, BUILTIN_GLOBAL_INVOCATION_ID, BinOp, CAP_INT64,
-    CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES, CAP_SHADER, DEC_BLOCK, DEC_BUILTIN, DEC_OFFSET,
-    EXEC_MODEL_GL_COMPUTE, Id, MEM_GLSL450, ModuleBuilder, STORAGE_INPUT,
-    STORAGE_PHYSICAL_STORAGE_BUFFER, STORAGE_PUSH_CONSTANT, UnOp,
+    CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES, CAP_SHADER, CmpOp, DEC_BLOCK, DEC_BUILTIN, DEC_OFFSET,
+    EXEC_MODEL_GL_COMPUTE, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_SQRT, Id, MEM_GLSL450,
+    ModuleBuilder, STORAGE_INPUT, STORAGE_PHYSICAL_STORAGE_BUFFER, STORAGE_PUSH_CONSTANT, UnOp,
 };
 
 #[derive(Debug, Clone)]
@@ -58,11 +59,11 @@ pub fn emit_compute_from_words(
     b.capability(CAP_SHADER);
     b.capability(CAP_INT64);
     b.capability(CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
-    let _glsl = b.ext_inst_import("GLSL.std.450");
+    let glsl = b.ext_inst_import("GLSL.std.450");
     b.memory_model(ADDR_PHYSICAL_STORAGE_BUFFER64, MEM_GLSL450);
 
     let ty_void = b.type_void();
-    let _ty_bool = b.type_bool();
+    let ty_bool = b.type_bool();
     let ty_u32 = b.type_int(32, 0);
     let ty_i32 = b.type_int(32, 1);
     let ty_u64 = b.type_int(64, 0);
@@ -95,6 +96,7 @@ pub fn emit_compute_from_words(
     let c_2_u32 = b.const_u32(ty_u32, 2);
     let c_3_u32 = b.const_u32(ty_u32, 3);
     let c_4_u32 = b.const_u32(ty_u32, 4);
+    let c_1_0_f32 = b.const_f32(ty_f32, 1.0);
     let c_32_u64 = b.const_u64(ty_u64, 32);
 
     let main_id = b.begin_function(ty_void, ty_fn_void);
@@ -108,6 +110,7 @@ pub fn emit_compute_from_words(
 
     let gid_vec = b.load(ty_v3u32, var_gid);
     let gid_x = b.composite_extract(ty_u32, gid_vec, 0);
+    let vcc = b.cmp(CmpOp::IEq, ty_bool, c_0_u32, c_0_u32);
 
     // Seed initial SGPRs from push constants (arg0..arg3 -> s[0..8], count -> s8).
     let mut sgprs: HashMap<u8, Id> = HashMap::new();
@@ -133,13 +136,17 @@ pub fn emit_compute_from_words(
 
     let mut emitter = Emitter {
         b: &mut b,
+        glsl,
+        ty_bool,
         ty_u32,
         ty_i32,
         ty_u64,
         ty_f32,
         ty_ptr_psb_u32,
         ty_ptr_psb_u64,
+        c_1_0_f32,
         c_32_u64,
+        vcc,
         sgprs,
         sgpr_u64,
         vgprs,
@@ -212,13 +219,17 @@ pub fn emit_compute_from_words(
 
 struct Emitter<'a> {
     b: &'a mut ModuleBuilder,
+    glsl: Id,
+    ty_bool: Id,
     ty_u32: Id,
     ty_i32: Id,
     ty_u64: Id,
     ty_f32: Id,
     ty_ptr_psb_u32: Id,
     ty_ptr_psb_u64: Id,
+    c_1_0_f32: Id,
     c_32_u64: Id,
+    vcc: Id,
     sgprs: HashMap<u8, Id>,
     sgpr_u64: HashMap<u8, Id>,
     vgprs: HashMap<u8, Id>,
@@ -483,6 +494,12 @@ impl<'a> Emitter<'a> {
         if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
             return Ok(());
         }
+        if name == "v_cmp_lt_u32" {
+            let a = self.read_u32(offset, v.src[0])?;
+            let b = self.read_u32(offset, v.src[1])?;
+            self.vcc = self.b.cmp(CmpOp::ULt, self.ty_bool, a, b);
+            return Ok(());
+        }
         let Some(dst) = v.dst else {
             return Err(ShaderError::Unsupported {
                 offset,
@@ -492,6 +509,12 @@ impl<'a> Emitter<'a> {
         let abs = |i: usize| (v.abs >> i) & 1 != 0;
         let neg = |i: usize| (v.neg >> i) & 1 != 0;
         match name {
+            "v_cndmask_b32" => {
+                let f_val = self.read_u32(offset, v.src[0])?;
+                let t_val = self.read_u32(offset, v.src[1])?;
+                let r = self.b.select(self.ty_u32, self.vcc, t_val, f_val);
+                self.write_u32(offset, dst, r)
+            }
             "v_mov_b32" => {
                 let val = self.read_u32(offset, v.src[0])?;
                 self.write_u32(offset, dst, val)
@@ -583,6 +606,35 @@ impl<'a> Emitter<'a> {
                 let a = self.read_f32(offset, v.src[0], abs(0), neg(0))?;
                 let b = self.read_f32(offset, v.src[1], abs(1), neg(1))?;
                 let r = self.b.binop(BinOp::FMul, self.ty_f32, a, b);
+                self.write_f32(offset, dst, r)
+            }
+            "v_min_f32" => {
+                let a = self.read_f32(offset, v.src[0], abs(0), neg(0))?;
+                let b = self.read_f32(offset, v.src[1], abs(1), neg(1))?;
+                let r = self.b.ext_inst(self.ty_f32, self.glsl, GLSL_FMIN, &[a, b]);
+                self.write_f32(offset, dst, r)
+            }
+            "v_max_f32" => {
+                let a = self.read_f32(offset, v.src[0], abs(0), neg(0))?;
+                let b = self.read_f32(offset, v.src[1], abs(1), neg(1))?;
+                let r = self.b.ext_inst(self.ty_f32, self.glsl, GLSL_FMAX, &[a, b]);
+                self.write_f32(offset, dst, r)
+            }
+            "v_rcp_f32" => {
+                let a = self.read_f32(offset, v.src[0], abs(0), neg(0))?;
+                let r = self.b.binop(BinOp::FDiv, self.ty_f32, self.c_1_0_f32, a);
+                self.write_f32(offset, dst, r)
+            }
+            "v_rsq_f32" => {
+                let a = self.read_f32(offset, v.src[0], abs(0), neg(0))?;
+                let r = self
+                    .b
+                    .ext_inst(self.ty_f32, self.glsl, GLSL_INVERSE_SQRT, &[a]);
+                self.write_f32(offset, dst, r)
+            }
+            "v_sqrt_f32" => {
+                let a = self.read_f32(offset, v.src[0], abs(0), neg(0))?;
+                let r = self.b.ext_inst(self.ty_f32, self.glsl, GLSL_SQRT, &[a]);
                 self.write_f32(offset, dst, r)
             }
             "v_fma_f32" | "v_mad_f32" => {
@@ -677,6 +729,34 @@ impl<'a> Emitter<'a> {
                 let val = self.b.load_aligned(self.ty_u32, ptr, 4);
                 self.write_u32(offset, dst, val)
             }
+            "global_load_dwordx2" | "global_load_dwordx4" => {
+                let Operand::Vector { reg, .. } = dst.ok_or(ShaderError::Unsupported {
+                    offset,
+                    what: "global_load without dst",
+                })?
+                else {
+                    return Err(ShaderError::Unsupported {
+                        offset,
+                        what: "non-vgpr global_load dst",
+                    });
+                };
+                let count = if name.ends_with("x4") { 4u8 } else { 2u8 };
+                for i in 0..count {
+                    let off = self.b.const_u64(self.ty_u64, u64::from(i) * 4);
+                    let lane_addr = self.b.binop(BinOp::IAdd, self.ty_u64, eff_addr, off);
+                    let ptr = self.b.convert_u_to_ptr(self.ty_ptr_psb_u32, lane_addr);
+                    let val = self.b.load_aligned(self.ty_u32, ptr, 4);
+                    self.write_u32(
+                        offset,
+                        Operand::Vector {
+                            reg: reg.saturating_add(i),
+                            dwords: 1,
+                        },
+                        val,
+                    )?;
+                }
+                Ok(())
+            }
             "global_store_dword" => {
                 let data_op = data.ok_or(ShaderError::Unsupported {
                     offset,
@@ -685,6 +765,33 @@ impl<'a> Emitter<'a> {
                 let val = self.read_u32(offset, data_op)?;
                 let ptr = self.b.convert_u_to_ptr(self.ty_ptr_psb_u32, eff_addr);
                 self.b.store_aligned(ptr, val, 4);
+                Ok(())
+            }
+            "global_store_dwordx2" | "global_store_dwordx4" => {
+                let Operand::Vector { reg, .. } = data.ok_or(ShaderError::Unsupported {
+                    offset,
+                    what: "global_store without data",
+                })?
+                else {
+                    return Err(ShaderError::Unsupported {
+                        offset,
+                        what: "non-vgpr global_store data",
+                    });
+                };
+                let count = if name.ends_with("x4") { 4u8 } else { 2u8 };
+                for i in 0..count {
+                    let off = self.b.const_u64(self.ty_u64, u64::from(i) * 4);
+                    let lane_addr = self.b.binop(BinOp::IAdd, self.ty_u64, eff_addr, off);
+                    let val = self.read_u32(
+                        offset,
+                        Operand::Vector {
+                            reg: reg.saturating_add(i),
+                            dwords: 1,
+                        },
+                    )?;
+                    let ptr = self.b.convert_u_to_ptr(self.ty_ptr_psb_u32, lane_addr);
+                    self.b.store_aligned(ptr, val, 4);
+                }
                 Ok(())
             }
             _ => Err(ShaderError::Unsupported {

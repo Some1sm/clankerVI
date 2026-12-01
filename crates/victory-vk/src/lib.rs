@@ -1,13 +1,19 @@
 //! Direct Vulkan 1.4 backend for VIctory-xmem (zero external runtime crates).
 
 pub mod compute;
+pub mod descriptors;
 pub mod device;
 pub mod ffi;
 pub mod pool;
+pub mod render;
+pub mod swapchain;
 
 pub use compute::{ComputePipeline, ComputePushConstants};
+pub use descriptors::BindlessHeap;
 pub use device::{BdaBuffer, VkDeviceContext};
 pub use pool::ThreadCommandPool;
+pub use render::{GraphicsPipeline, RenderTarget};
+pub use swapchain::SwapchainConfig;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VkError {

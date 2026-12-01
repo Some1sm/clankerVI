@@ -12,9 +12,10 @@ use crate::ffi::{
     PFN_vkGetPhysicalDeviceMemoryProperties, PFN_vkGetPhysicalDeviceProperties,
     PFN_vkGetPhysicalDeviceQueueFamilyProperties, VK_API_VERSION_1_4,
     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
     VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT,
+    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT,
     VK_SEMAPHORE_TYPE_TIMELINE, VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_APPLICATION_INFO,
     VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -233,6 +234,12 @@ impl VkDeviceContext {
         feat12.bufferDeviceAddress = VK_TRUE;
         feat12.scalarBlockLayout = VK_TRUE;
         feat12.descriptorIndexing = VK_TRUE;
+        feat12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+        feat12.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+        feat12.descriptorBindingPartiallyBound = VK_TRUE;
+        feat12.descriptorBindingVariableDescriptorCount = VK_TRUE;
+        feat12.runtimeDescriptorArray = VK_TRUE;
+        feat12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
 
         let prio = 1.0f32;
         let q_ci = VkDeviceQueueCreateInfo {
@@ -361,7 +368,7 @@ impl VkDeviceContext {
             pNext: null(),
             semaphore: self.timeline_sem,
             value: signal_value,
-            stageMask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
             deviceIndex: 0,
         };
         let submit = VkSubmitInfo2 {
@@ -432,7 +439,10 @@ impl BdaBuffer {
             pNext: null(),
             flags: 0,
             size: alloc_size,
-            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             sharingMode: VK_SHARING_MODE_EXCLUSIVE,
             queueFamilyIndexCount: 0,
             pQueueFamilyIndices: null(),

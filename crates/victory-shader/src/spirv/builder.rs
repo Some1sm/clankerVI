@@ -12,6 +12,7 @@ const GENERATOR_ID: u32 = 0x5649_0001;
 
 // SPIR-V opcodes
 const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
 const OP_MEMORY_MODEL: u16 = 14;
 const OP_ENTRY_POINT: u16 = 15;
 const OP_EXECUTION_MODE: u16 = 16;
@@ -21,6 +22,11 @@ const OP_TYPE_BOOL: u16 = 20;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLER: u16 = 26;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
@@ -33,6 +39,8 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_VECTOR_SHUFFLE: u16 = 79;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_CONVERT_F_TO_U: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -48,6 +56,14 @@ const OP_I_SUB: u16 = 130;
 const OP_F_SUB: u16 = 131;
 const OP_I_MUL: u16 = 132;
 const OP_F_MUL: u16 = 133;
+const OP_F_DIV: u16 = 136;
+const OP_SELECT: u16 = 169;
+const OP_I_EQUAL: u16 = 170;
+const OP_I_NOT_EQUAL: u16 = 171;
+const OP_U_LESS_THAN: u16 = 176;
+const OP_U_GREATER_THAN_EQUAL: u16 = 179;
+const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_ORD_GREATER_THAN: u16 = 186;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
 const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
@@ -55,30 +71,58 @@ const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_BITWISE_NOT: u16 = 200;
+const OP_LOOP_MERGE: u16 = 246;
+const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
 
 // SPIR-V enums
 pub const CAP_SHADER: u32 = 1;
 pub const CAP_INT64: u32 = 11;
+pub const CAP_SHADER_NON_UNIFORM: u32 = 5301;
+pub const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
+pub const ADDR_LOGICAL: u32 = 0;
 pub const ADDR_PHYSICAL_STORAGE_BUFFER64: u32 = 5348;
 pub const MEM_GLSL450: u32 = 1;
 
+pub const EXEC_MODEL_VERTEX: u32 = 0;
+pub const EXEC_MODEL_FRAGMENT: u32 = 4;
 pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+pub const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
+pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 pub const STORAGE_INPUT: u32 = 1;
+pub const STORAGE_OUTPUT: u32 = 3;
 pub const STORAGE_PUSH_CONSTANT: u32 = 9;
 pub const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
 pub const DEC_BLOCK: u32 = 2;
 pub const DEC_BUILTIN: u32 = 11;
+pub const DEC_LOCATION: u32 = 30;
+pub const DEC_BINDING: u32 = 33;
+pub const DEC_DESCRIPTOR_SET: u32 = 34;
 pub const DEC_OFFSET: u32 = 35;
 
+pub const BUILTIN_POSITION: u32 = 0;
 pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+pub const BUILTIN_VERTEX_INDEX: u32 = 42;
 pub const MEMORY_ACCESS_ALIGNED: u32 = 0x2;
+
+// GLSL.std.450 instruction numbers
+pub const GLSL_FABS: u32 = 4;
+pub const GLSL_FLOOR: u32 = 8;
+pub const GLSL_CEIL: u32 = 9;
+pub const GLSL_SQRT: u32 = 31;
+pub const GLSL_INVERSE_SQRT: u32 = 32;
+pub const GLSL_FMIN: u32 = 37;
+pub const GLSL_FMAX: u32 = 40;
+pub const GLSL_FCLAMP: u32 = 43;
+pub const GLSL_FMA: u32 = 50;
 
 pub type Id = u32;
 
@@ -160,6 +204,14 @@ impl ModuleBuilder {
         );
     }
 
+    pub fn execution_mode_origin_upper_left(&mut self, func: Id) {
+        emit(
+            &mut self.execution_modes,
+            OP_EXECUTION_MODE,
+            &[func, EXEC_MODE_ORIGIN_UPPER_LEFT],
+        );
+    }
+
     pub fn decorate(&mut self, target: Id, decoration: u32, extra: &[u32]) {
         let mut ops = Vec::with_capacity(2 + extra.len());
         ops.push(target);
@@ -215,6 +267,61 @@ impl ModuleBuilder {
         id
     }
 
+    pub fn type_image(
+        &mut self,
+        sampled_ty: Id,
+        dim: u32,
+        depth: u32,
+        arrayed: u32,
+        ms: u32,
+        sampled: u32,
+        format: u32,
+    ) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_TYPE_IMAGE,
+            &[id, sampled_ty, dim, depth, arrayed, ms, sampled, format],
+        );
+        id
+    }
+
+    pub fn type_sampler(&mut self) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.types_consts_globals, OP_TYPE_SAMPLER, &[id]);
+        id
+    }
+
+    pub fn type_sampled_image(&mut self, image_ty: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_TYPE_SAMPLED_IMAGE,
+            &[id, image_ty],
+        );
+        id
+    }
+
+    pub fn type_array(&mut self, elem_ty: Id, length_const: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_TYPE_ARRAY,
+            &[id, elem_ty, length_const],
+        );
+        id
+    }
+
+    pub fn type_runtime_array(&mut self, elem_ty: Id) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_TYPE_RUNTIME_ARRAY,
+            &[id, elem_ty],
+        );
+        id
+    }
+
     pub fn type_struct(&mut self, members: &[Id]) -> Id {
         let id = self.alloc_id();
         let mut ops = Vec::with_capacity(1 + members.len());
@@ -255,6 +362,16 @@ impl ModuleBuilder {
             &[u32_ty, id, val],
         );
         self.const_u32.insert(val, id);
+        id
+    }
+
+    pub fn const_f32(&mut self, f32_ty: Id, val: f32) -> Id {
+        let id = self.alloc_id();
+        emit(
+            &mut self.types_consts_globals,
+            OP_CONSTANT,
+            &[f32_ty, id, val.to_bits()],
+        );
         id
     }
 
@@ -324,12 +441,38 @@ impl ModuleBuilder {
         id
     }
 
+    pub fn store(&mut self, ptr: Id, obj: Id) {
+        emit(&mut self.functions, OP_STORE, &[ptr, obj]);
+    }
+
     pub fn store_aligned(&mut self, ptr: Id, obj: Id, align: u32) {
         emit(
             &mut self.functions,
             OP_STORE,
             &[ptr, obj, MEMORY_ACCESS_ALIGNED, align],
         );
+    }
+
+    pub fn composite_construct(&mut self, ty: Id, constituents: &[Id]) -> Id {
+        let id = self.alloc_id();
+        let mut ops = Vec::with_capacity(2 + constituents.len());
+        ops.push(ty);
+        ops.push(id);
+        ops.extend_from_slice(constituents);
+        emit(&mut self.functions, OP_COMPOSITE_CONSTRUCT, &ops);
+        id
+    }
+
+    pub fn vector_shuffle(&mut self, ty: Id, v1: Id, v2: Id, comps: &[u32]) -> Id {
+        let id = self.alloc_id();
+        let mut ops = Vec::with_capacity(4 + comps.len());
+        ops.push(ty);
+        ops.push(id);
+        ops.push(v1);
+        ops.push(v2);
+        ops.extend_from_slice(comps);
+        emit(&mut self.functions, OP_VECTOR_SHUFFLE, &ops);
+        id
     }
 
     pub fn composite_extract(&mut self, ty: Id, composite: Id, index: u32) -> Id {
@@ -340,6 +483,66 @@ impl ModuleBuilder {
             &[ty, id, composite, index],
         );
         id
+    }
+
+    pub fn ext_inst(&mut self, ty: Id, set: Id, instruction: u32, operands: &[Id]) -> Id {
+        let id = self.alloc_id();
+        let mut ops = Vec::with_capacity(4 + operands.len());
+        ops.push(ty);
+        ops.push(id);
+        ops.push(set);
+        ops.push(instruction);
+        ops.extend_from_slice(operands);
+        emit(&mut self.functions, OP_EXT_INST, &ops);
+        id
+    }
+
+    pub fn select(&mut self, ty: Id, cond: Id, obj1: Id, obj2: Id) -> Id {
+        let id = self.alloc_id();
+        emit(&mut self.functions, OP_SELECT, &[ty, id, cond, obj1, obj2]);
+        id
+    }
+
+    pub fn cmp(&mut self, op: CmpOp, bool_ty: Id, a: Id, b: Id) -> Id {
+        let opcode = match op {
+            CmpOp::IEq => OP_I_EQUAL,
+            CmpOp::INe => OP_I_NOT_EQUAL,
+            CmpOp::ULt => OP_U_LESS_THAN,
+            CmpOp::UGe => OP_U_GREATER_THAN_EQUAL,
+            CmpOp::FLt => OP_F_ORD_LESS_THAN,
+            CmpOp::FGt => OP_F_ORD_GREATER_THAN,
+        };
+        let id = self.alloc_id();
+        emit(&mut self.functions, opcode, &[bool_ty, id, a, b]);
+        id
+    }
+
+    pub fn block(&mut self, label: Id) {
+        emit(&mut self.functions, OP_LABEL, &[label]);
+    }
+
+    pub fn selection_merge(&mut self, merge_block: Id, control: u32) {
+        emit(&mut self.functions, OP_SELECTION_MERGE, &[merge_block, control]);
+    }
+
+    pub fn loop_merge(&mut self, merge_block: Id, continue_block: Id, control: u32) {
+        emit(
+            &mut self.functions,
+            OP_LOOP_MERGE,
+            &[merge_block, continue_block, control],
+        );
+    }
+
+    pub fn branch(&mut self, target: Id) {
+        emit(&mut self.functions, OP_BRANCH, &[target]);
+    }
+
+    pub fn branch_conditional(&mut self, cond: Id, true_label: Id, false_label: Id) {
+        emit(
+            &mut self.functions,
+            OP_BRANCH_CONDITIONAL,
+            &[cond, true_label, false_label],
+        );
     }
 
     pub fn bitcast(&mut self, ty: Id, operand: Id) -> Id {
@@ -406,6 +609,7 @@ impl ModuleBuilder {
             BinOp::FAdd => OP_F_ADD,
             BinOp::FSub => OP_F_SUB,
             BinOp::FMul => OP_F_MUL,
+            BinOp::FDiv => OP_F_DIV,
             BinOp::Shl => OP_SHIFT_LEFT_LOGICAL,
             BinOp::LShr => OP_SHIFT_RIGHT_LOGICAL,
             BinOp::AShr => OP_SHIFT_RIGHT_ARITHMETIC,
@@ -462,12 +666,23 @@ pub enum BinOp {
     FAdd,
     FSub,
     FMul,
+    FDiv,
     Shl,
     LShr,
     AShr,
     And,
     Or,
     Xor,
+}
+
+#[derive(Clone, Copy)]
+pub enum CmpOp {
+    IEq,
+    INe,
+    ULt,
+    UGe,
+    FLt,
+    FGt,
 }
 
 fn emit(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {

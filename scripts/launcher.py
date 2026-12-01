@@ -28,6 +28,7 @@ BUILDS = ["release", "diag"]
 CONSOLES = ["series-x", "series-s"]
 VRAM_ROOMS = ["Auto", "14336", "16384", "18432"]
 LOG_LEVELS = ["warn", "info", "error"]
+BACKENDS = ["D3D12 (vkd3d-proton)", "Vulkan 1.4 (experimental)"]
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 WARM_RE = re.compile(r"(\d+)\s+of\s+(\d+),\s*([0-9.]+)\s*s")
@@ -55,6 +56,7 @@ class LauncherConfig:
     console: str = "series-x"
     vram_room_mb: str = "Auto"
     log_level: str = "warn"
+    backend: str = "D3D12 (vkd3d-proton)"
     adapter: str = "7900 XTX"
     fsr: bool = True
     fg: bool = True
@@ -98,6 +100,8 @@ def build_command(cfg: LauncherConfig) -> list[str]:
         cmd.extend(["--more", f"VICTORY_D3D12_ADAPTER={cfg.adapter.strip()}"])
     if cfg.vram_room_mb != "Auto":
         cmd.extend(["--more", f"VICTORY_VRAM_ROOM_MB={cfg.vram_room_mb}"])
+    if cfg.backend.startswith("Vulkan"):
+        cmd.extend(["--more", "VICTORY_BACKEND=vulkan"])
     cmd.extend(["--more", f"VICTORY_LOG={cfg.log_level},victory_gpu::um=info"])
     return cmd
 
@@ -203,6 +207,7 @@ class LauncherApp:
         self.var_console = tk.StringVar(value=self.cfg.console)
         self.var_vram = tk.StringVar(value=self.cfg.vram_room_mb)
         self.var_log = tk.StringVar(value=self.cfg.log_level)
+        self.var_backend = tk.StringVar(value=self.cfg.backend)
         self.var_adapter = tk.StringVar(value=self.cfg.adapter)
         self.var_fsr = tk.BooleanVar(value=self.cfg.fsr)
         self.var_fg = tk.BooleanVar(value=self.cfg.fg)
@@ -220,9 +225,10 @@ class LauncherApp:
 
         ttk.Label(card, text="Adapter:").grid(row=3, column=2, sticky="w", padx=(14, 8), pady=4)
         ttk.Entry(card, textvariable=self.var_adapter).grid(row=3, column=3, sticky="ew", pady=4)
+        self._combo(card, 4, 0, "Backend:", self.var_backend, BACKENDS)
 
         checks = ttk.Frame(card, style="Card.TFrame")
-        checks.grid(row=4, column=0, columnspan=5, sticky="w", pady=(8, 0))
+        checks.grid(row=5, column=0, columnspan=5, sticky="w", pady=(8, 0))
         ttk.Checkbutton(checks, text="FSR 4 Upscaler (--fsr)", variable=self.var_fsr).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(checks, text="Frame Generation (--fg)", variable=self.var_fg, command=self._on_fg_toggle).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(checks, text="Ray Tracing (--raytracing)", variable=self.var_rt).pack(side="left")
@@ -300,6 +306,7 @@ class LauncherApp:
             console=self.var_console.get(),
             vram_room_mb=self.var_vram.get(),
             log_level=self.var_log.get(),
+            backend=self.var_backend.get(),
             adapter=self.var_adapter.get(),
             fsr=self.var_fsr.get(),
             fg=self.var_fg.get(),
