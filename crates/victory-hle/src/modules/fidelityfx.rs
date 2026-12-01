@@ -303,9 +303,26 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     Ok((host, version))
 }
 
-fn is_fsr_4_1(name: &str) -> bool {
-    name.strip_prefix("4.1.")
-        .is_some_and(|patch| patch.starts_with(|c: char| c.is_ascii_digit()))
+fn requested_fsr_version() -> String {
+    std::env::var("VICTORY_FSR_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("4.1"))
+}
+
+fn provider_matches_version(name: &str, requested: &str) -> bool {
+    let has_digit_after = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    match requested {
+        "any" | "*" => true,
+        "4" | "4.1" => has_digit_after("4.1."),
+        "3" => has_digit_after("3.1.") || has_digit_after("3."),
+        "3.1" => has_digit_after("3.1."),
+        exact => name == exact || name.starts_with(exact),
+    }
 }
 
 /// The SDK supplies the version id to put in the context creation chain.
@@ -340,6 +357,7 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             "upscaler version names could not be queried (code {code})"
         ));
     }
+    let requested = requested_fsr_version();
     let mut available = Vec::new();
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
         if !name.is_null() {
@@ -347,14 +365,14 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
                 .into_owned();
-            if is_fsr_4_1(&name) {
+            if provider_matches_version(&name, &requested) {
                 return Ok((id, name));
             }
             available.push(name);
         }
     }
     Err(format!(
-        "no FSR 4.1 provider for this adapter (available: {})",
+        "no FSR {requested} provider for this adapter (available: {})",
         available.join(", ")
     ))
 }
@@ -450,14 +468,18 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a NUL-terminated name the DLL keeps, if any.
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
+    let requested_version = requested_fsr_version();
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1)
+        || !name
+            .as_deref()
+            .is_some_and(|n| provider_matches_version(n, &requested_version))
     {
         tracing::warn!(
             query_code,
+            requested = requested_version,
             provider = name.as_deref().unwrap_or("?"),
-            "FidelityFX created a different provider than the requested 4.1"
+            "FidelityFX created a different provider than requested"
         );
         // SAFETY: the PC provider just created the context with this allocator.
         unsafe { (host.destroy)(context, memory) };

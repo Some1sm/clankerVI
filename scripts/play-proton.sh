@@ -252,9 +252,14 @@ if (( FSR == 1 )); then
     fi
     export VICTORY_FIDELITYFX_DIR="${VICTORY_FIDELITYFX_DIR:-$(to_win_path "$FFX_DIR")}"
     export VICTORY_UPSCALER="${VICTORY_UPSCALER:-7}"
+    export VICTORY_FSR_VERSION="${VICTORY_FSR_VERSION:-3.1}"
     export VICTORY_FFX_SCALE="${VICTORY_FFX_SCALE:-0.6667}"
     if [[ -f "$XMEM_DIR/dlls/fsr4/amdxc64.dll" && -f "$XMEM_DIR/dlls/fsr4/amdxcffx64.dll" ]]; then
-        export FSR4_UPGRADE="${FSR4_UPGRADE:-1}"
+        if [[ "${VICTORY_FSR_VERSION}" == 3* ]]; then
+            export FSR4_UPGRADE="${FSR4_UPGRADE:-0}"
+        else
+            export FSR4_UPGRADE="${FSR4_UPGRADE:-1}"
+        fi
     fi
     if (( FG == 1 )); then
         export VICTORY_FIDELITYFX_FRAMEGEN=1
@@ -265,6 +270,10 @@ fi
 for kv in "${MORE_ENVS[@]}"; do
     export "$kv"
 done
+
+if (( FSR == 1 )) && [[ "${VICTORY_FSR_VERSION:-}" == 3* ]] && [[ "${FSR4_UPGRADE:-1}" == "1" ]]; then
+    export FSR4_UPGRADE=0
+fi
 
 WIN_VICTORY="$(to_win_path "$VICTORY_EXE")"
 CMD_ARGS=()
