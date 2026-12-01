@@ -74,6 +74,8 @@
 *.swp
 Thumbs.db
 .DS_Store
+__pycache__/
+*.pyc
 
 # Fetched, built or written by setup.sh and run.sh
 /deps/
