@@ -5,6 +5,7 @@ let
     ps.mako
     ps.pyyaml
     ps.packaging
+    ps.tkinter
   ]);
 in
 pkgs.mkShell {
