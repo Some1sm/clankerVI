@@ -17,6 +17,9 @@
 
 pub mod builder;
 pub mod graphics;
+pub mod ir_bridge;
+
+pub use ir_bridge::{CompiledSpirvProgram, SpirvCompileTarget, compile_compute_with_hw_bvh64};
 
 use std::collections::HashMap;
 
@@ -25,8 +28,9 @@ use crate::gfx10::{Fields, NULL, Operand, Valu, decode};
 use builder::{
     ADDR_PHYSICAL_STORAGE_BUFFER64, BUILTIN_GLOBAL_INVOCATION_ID, BinOp, CAP_INT64,
     CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES, CAP_SHADER, CmpOp, DEC_BLOCK, DEC_BUILTIN, DEC_OFFSET,
-    EXEC_MODEL_GL_COMPUTE, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_SQRT, Id, MEM_GLSL450,
-    ModuleBuilder, STORAGE_INPUT, STORAGE_PHYSICAL_STORAGE_BUFFER, STORAGE_PUSH_CONSTANT, UnOp,
+    EXEC_MODEL_GL_COMPUTE, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_SQRT, GLSL_UMIN, Id,
+    MEM_GLSL450, ModuleBuilder, STORAGE_INPUT, STORAGE_PHYSICAL_STORAGE_BUFFER,
+    STORAGE_PUSH_CONSTANT, UnOp,
 };
 
 #[derive(Debug, Clone)]
@@ -1010,20 +1014,108 @@ pub fn emit_bvh64_test_compute(workgroup_size: [u32; 3]) -> SpirvCompute {
     }
 }
 
+/// Emits a native SPIR-V 1.6 compute kernel that clamps 4-dword indirect argument
+/// records (`args_bda` = `arg0`) element-wise against per-job unsigned caps
+/// (`limits_bda` = `arg1`) for `count` jobs (`gid.x < count`).
+pub fn emit_indirect_clamp_compute(workgroup_size: [u32; 3]) -> SpirvCompute {
+    let mut b = ModuleBuilder::new();
+    b.capability(CAP_SHADER);
+    b.capability(CAP_INT64);
+    b.capability(CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(ADDR_PHYSICAL_STORAGE_BUFFER64, MEM_GLSL450);
+
+    let ty_void = b.type_void();
+    let ty_bool = b.type_bool();
+    let ty_u32 = b.type_int(32, 0);
+    let ty_u64 = b.type_int(64, 0);
+    let ty_v3u32 = b.type_vector(ty_u32, 3);
+    let ty_fn_void = b.type_function(ty_void, &[]);
+
+    let ty_ptr_in_v3u32 = b.type_pointer(STORAGE_INPUT, ty_v3u32);
+    let ty_pc_struct = b.type_struct(&[ty_u64, ty_u64, ty_u64, ty_u64, ty_u32, ty_u32]);
+    b.decorate(ty_pc_struct, DEC_BLOCK, &[]);
+    for idx in 0..4u32 {
+        b.member_decorate(ty_pc_struct, idx, DEC_OFFSET, &[idx * 8]);
+    }
+    b.member_decorate(ty_pc_struct, 4, DEC_OFFSET, &[32]);
+    b.member_decorate(ty_pc_struct, 5, DEC_OFFSET, &[36]);
+
+    let ty_ptr_pc_struct = b.type_pointer(STORAGE_PUSH_CONSTANT, ty_pc_struct);
+    let ty_ptr_pc_u64 = b.type_pointer(STORAGE_PUSH_CONSTANT, ty_u64);
+    let ty_ptr_pc_u32 = b.type_pointer(STORAGE_PUSH_CONSTANT, ty_u32);
+    let ty_ptr_psb_u32 = b.type_pointer(STORAGE_PHYSICAL_STORAGE_BUFFER, ty_u32);
+
+    let var_gid = b.global_variable(ty_ptr_in_v3u32, STORAGE_INPUT);
+    b.decorate(var_gid, DEC_BUILTIN, &[BUILTIN_GLOBAL_INVOCATION_ID]);
+    let var_pc = b.global_variable(ty_ptr_pc_struct, STORAGE_PUSH_CONSTANT);
+
+    let c_0_u32 = b.const_u32(ty_u32, 0);
+    let c_1_u32 = b.const_u32(ty_u32, 1);
+    let c_4_u32 = b.const_u32(ty_u32, 4);
+    let c_16_u64 = b.const_u64(ty_u64, 16);
+
+    let main_id = b.begin_function(ty_void, ty_fn_void);
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", &[var_gid, var_pc]);
+    b.execution_mode_local_size(
+        main_id,
+        workgroup_size[0],
+        workgroup_size[1],
+        workgroup_size[2],
+    );
+
+    let gid_vec = b.load(ty_v3u32, var_gid);
+    let gid_x = b.composite_extract(ty_u32, gid_vec, 0);
+    let ptr_count = b.access_chain(ty_ptr_pc_u32, var_pc, &[c_4_u32]);
+    let count = b.load(ty_u32, ptr_count);
+
+    let in_bounds = b.cmp(CmpOp::ULt, ty_bool, gid_x, count);
+    let then_blk = b.alloc_id();
+    let merge_blk = b.alloc_id();
+    b.selection_merge(merge_blk, 0);
+    b.branch_conditional(in_bounds, then_blk, merge_blk);
+    b.block(then_blk);
+
+    let p0 = b.access_chain(ty_ptr_pc_u64, var_pc, &[c_0_u32]);
+    let args_base = b.load(ty_u64, p0);
+    let p1 = b.access_chain(ty_ptr_pc_u64, var_pc, &[c_1_u32]);
+    let limits_base = b.load(ty_u64, p1);
+
+    let gid_u64 = b.uconvert(ty_u64, gid_x);
+    let job_off = b.binop(BinOp::IMul, ty_u64, gid_u64, c_16_u64);
+    let args_job = b.binop(BinOp::IAdd, ty_u64, args_base, job_off);
+    let limits_job = b.binop(BinOp::IAdd, ty_u64, limits_base, job_off);
+
+    for word_idx in 0..4u64 {
+        let byte_off = b.const_u64(ty_u64, word_idx * 4);
+        let arg_addr = b.binop(BinOp::IAdd, ty_u64, args_job, byte_off);
+        let lim_addr = b.binop(BinOp::IAdd, ty_u64, limits_job, byte_off);
+        let arg_ptr = b.convert_u_to_ptr(ty_ptr_psb_u32, arg_addr);
+        let lim_ptr = b.convert_u_to_ptr(ty_ptr_psb_u32, lim_addr);
+        let val = b.load_aligned(ty_u32, arg_ptr, 4);
+        let cap = b.load_aligned(ty_u32, lim_ptr, 4);
+        let clamped = b.ext_inst(ty_u32, glsl, GLSL_UMIN, &[val, cap]);
+        b.store_aligned(arg_ptr, clamped, 4);
+    }
+
+    b.branch(merge_blk);
+    b.block(merge_blk);
+    b.end_function();
+
+    SpirvCompute {
+        words: b.finish(),
+        workgroup_size,
+        push_constant_size: 40,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    #[test]
-    fn spirv_emitter_validates_with_spirv_val() {
-        let words = sample_fma_gfx10_words();
-        let spv = emit_compute_from_words(&words, [64, 1, 1]).expect("emit spir-v");
-        assert!(spv.words.len() > 20);
-        assert_eq!(spv.words[0], builder::SPIRV_MAGIC);
-        assert_eq!(spv.words[1], builder::SPIRV_VERSION_1_6);
-
+    pub(super) fn validate_spirv_bytes(bytes: &[u8]) {
         let mut child = Command::new("spirv-val")
             .args(["--target-env", "vulkan1.4", "-"])
             .stdin(Stdio::piped())
@@ -1035,7 +1127,7 @@ mod tests {
             .stdin
             .as_mut()
             .unwrap()
-            .write_all(spv.as_bytes())
+            .write_all(bytes)
             .expect("write spirv bytes");
         let output = child.wait_with_output().expect("wait spirv-val");
         if !output.status.success() {
@@ -1046,5 +1138,23 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn spirv_emitter_validates_with_spirv_val() {
+        let words = sample_fma_gfx10_words();
+        let spv = emit_compute_from_words(&words, [64, 1, 1]).expect("emit spir-v");
+        assert!(spv.words.len() > 20);
+        assert_eq!(spv.words[0], builder::SPIRV_MAGIC);
+        assert_eq!(spv.words[1], builder::SPIRV_VERSION_1_6);
+        validate_spirv_bytes(spv.as_bytes());
+    }
+
+    #[test]
+    fn indirect_clamp_compute_validates_with_spirv_val() {
+        let spv = emit_indirect_clamp_compute([64, 1, 1]);
+        assert_eq!(spv.words[0], builder::SPIRV_MAGIC);
+        assert_eq!(spv.words[1], builder::SPIRV_VERSION_1_6);
+        validate_spirv_bytes(spv.as_bytes());
     }
 }

@@ -335,6 +335,16 @@ impl VkDeviceContext {
         )))
     }
 
+    /// Returns the raw Vulkan loader handle for dynamic extension lookups.
+    pub fn loader(&self) -> &VulkanLoader {
+        &self._loader
+    }
+
+    /// Returns the raw `VkInstance` handle.
+    pub fn instance(&self) -> VkInstance {
+        self.instance
+    }
+
     /// Allocates a host-visible, coherent, BDA-enabled storage buffer mapped persistently.
     pub fn alloc_host_bda_buffer(self: &Arc<Self>, size: u64) -> Result<BdaBuffer, VkError> {
         BdaBuffer::new(
@@ -344,6 +354,28 @@ impl VkDeviceContext {
         )
     }
 
+    /// Creates a standard binary semaphore for WSI swapchain acquire/present sync.
+    pub fn create_binary_semaphore(&self) -> Result<VkSemaphore, VkError> {
+        let ci = VkSemaphoreCreateInfo {
+            sType: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            pNext: null(),
+            flags: 0,
+        };
+        let mut sem: VkSemaphore = 0;
+        vk_check(
+            unsafe { (self.fns.create_semaphore)(self.device, &ci, null(), &mut sem) },
+            "vkCreateSemaphore",
+        )?;
+        Ok(sem)
+    }
+
+    /// Destroys a semaphore created on this device.
+    pub fn destroy_semaphore(&self, sem: VkSemaphore) {
+        if sem != 0 {
+            unsafe { (self.fns.destroy_semaphore)(self.device, sem, null()) };
+        }
+    }
+
     /// Submits one command buffer using `vkQueueSubmit2` and returns the signaled timeline value.
     pub fn submit_one(&self, cmd: VkCommandBuffer) -> Result<u64, VkError> {
         self.submit_batch(&[cmd])
@@ -351,6 +383,16 @@ impl VkDeviceContext {
 
     /// Submits a slice of command buffers in one `vkQueueSubmit2` batch and returns the timeline value.
     pub fn submit_batch(&self, cmds: &[VkCommandBuffer]) -> Result<u64, VkError> {
+        self.submit_with_semaphores(cmds, &[], &[])
+    }
+
+    /// Submits command buffers with additional wait and signal semaphores alongside the device timeline.
+    pub fn submit_with_semaphores(
+        &self,
+        cmds: &[VkCommandBuffer],
+        waits: &[VkSemaphoreSubmitInfo],
+        signals: &[VkSemaphoreSubmitInfo],
+    ) -> Result<u64, VkError> {
         let cb_infos: Vec<VkCommandBufferSubmitInfo> = cmds
             .iter()
             .map(|&cmd| VkCommandBufferSubmitInfo {
@@ -363,24 +405,39 @@ impl VkDeviceContext {
 
         let _guard = self.queue_lock.lock().expect("queue lock poisoned");
         let signal_value = self.next_timeline_value.fetch_add(1, Ordering::Relaxed);
-        let sig_info = VkSemaphoreSubmitInfo {
+        let mut all_signals = Vec::with_capacity(1 + signals.len());
+        all_signals.push(VkSemaphoreSubmitInfo {
             sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             pNext: null(),
             semaphore: self.timeline_sem,
             value: signal_value,
             stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
             deviceIndex: 0,
-        };
+        });
+        for s in signals {
+            all_signals.push(VkSemaphoreSubmitInfo {
+                sType: s.sType,
+                pNext: s.pNext,
+                semaphore: s.semaphore,
+                value: s.value,
+                stageMask: s.stageMask,
+                deviceIndex: s.deviceIndex,
+            });
+        }
         let submit = VkSubmitInfo2 {
             sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
             pNext: null(),
             flags: 0,
-            waitSemaphoreInfoCount: 0,
-            pWaitSemaphoreInfos: null(),
+            waitSemaphoreInfoCount: waits.len() as u32,
+            pWaitSemaphoreInfos: if waits.is_empty() {
+                null()
+            } else {
+                waits.as_ptr()
+            },
             commandBufferInfoCount: cb_infos.len() as u32,
             pCommandBufferInfos: cb_infos.as_ptr(),
-            signalSemaphoreInfoCount: 1,
-            pSignalSemaphoreInfos: &sig_info,
+            signalSemaphoreInfoCount: all_signals.len() as u32,
+            pSignalSemaphoreInfos: all_signals.as_ptr(),
         };
         vk_check(
             unsafe { (self.fns.queue_submit2)(self.queue, 1, &submit, 0) },
@@ -433,6 +490,30 @@ unsafe impl Sync for BdaBuffer {}
 
 impl BdaBuffer {
     pub fn new(ctx: Arc<VkDeviceContext>, size: u64, memory_flags: u32) -> Result<Self, VkError> {
+        Self::new_with_usage(ctx, size, memory_flags, 0)
+    }
+
+    /// Allocates a host-visible, coherent, BDA-enabled buffer with additional usage flags
+    /// (such as `VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT` or `VK_BUFFER_USAGE_INDEX_BUFFER_BIT`).
+    pub fn new_host_visible_with_usage(
+        ctx: Arc<VkDeviceContext>,
+        size: u64,
+        extra_usage: u32,
+    ) -> Result<Self, VkError> {
+        Self::new_with_usage(
+            ctx,
+            size,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            extra_usage,
+        )
+    }
+
+    pub fn new_with_usage(
+        ctx: Arc<VkDeviceContext>,
+        size: u64,
+        memory_flags: u32,
+        extra_usage: u32,
+    ) -> Result<Self, VkError> {
         let alloc_size = size.max(4);
         let buf_ci = VkBufferCreateInfo {
             sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -442,7 +523,8 @@ impl BdaBuffer {
             usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
                 | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                 | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                | extra_usage,
             sharingMode: VK_SHARING_MODE_EXCLUSIVE,
             queueFamilyIndexCount: 0,
             pQueueFamilyIndices: null(),

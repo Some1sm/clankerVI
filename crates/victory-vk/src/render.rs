@@ -530,11 +530,10 @@ impl GraphicsPipeline {
         })
     }
 
-    pub fn cmd_bind_and_draw(
+    fn cmd_bind_state(
         &self,
         cmd: VkCommandBuffer,
         pc: &ComputePushConstants,
-        vertex_count: u32,
         width: u32,
         height: u32,
     ) {
@@ -564,7 +563,68 @@ impl GraphicsPipeline {
                     (pc as *const ComputePushConstants).cast::<c_void>(),
                 );
             }
+        }
+    }
+
+    pub fn cmd_bind_and_draw(
+        &self,
+        cmd: VkCommandBuffer,
+        pc: &ComputePushConstants,
+        vertex_count: u32,
+        width: u32,
+        height: u32,
+    ) {
+        self.cmd_bind_state(cmd, pc, width, height);
+        unsafe {
             (self.ctx.fns.cmd_draw)(cmd, vertex_count, 1, 0, 0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_bind_and_draw_indirect(
+        &self,
+        cmd: VkCommandBuffer,
+        pc: &ComputePushConstants,
+        indirect_buf: &BdaBuffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        width: u32,
+        height: u32,
+    ) {
+        self.cmd_bind_state(cmd, pc, width, height);
+        unsafe {
+            (self.ctx.fns.cmd_draw_indirect)(
+                cmd,
+                indirect_buf.buffer,
+                offset,
+                draw_count,
+                stride,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_bind_and_draw_indexed_indirect(
+        &self,
+        cmd: VkCommandBuffer,
+        pc: &ComputePushConstants,
+        indirect_buf: &BdaBuffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        width: u32,
+        height: u32,
+    ) {
+        self.cmd_bind_state(cmd, pc, width, height);
+        unsafe {
+            (self.ctx.fns.cmd_draw_indexed_indirect)(
+                cmd,
+                indirect_buf.buffer,
+                offset,
+                draw_count,
+                stride,
+            );
         }
     }
 }

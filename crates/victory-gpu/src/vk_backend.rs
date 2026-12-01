@@ -2,8 +2,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use victory_shader::spirv::emit_indirect_clamp_compute;
+use victory_vk::ffi::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 use victory_vk::{
-    BindlessHeap, ComputePushConstants, ThreadCommandPool, VkDeviceContext, VkError, VkPipelineCache,
+    BdaBuffer, BindlessHeap, ComputePushConstants, ThreadCommandPool, VkCommandEncoder,
+    VkDeviceContext, VkError, VkPipelineCache,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,55 @@ impl VulkanBackendState {
         let cmd = pool.begin_primary()?;
         pipeline.cmd_bind_and_dispatch(cmd, &pc, groups);
         pool.end(cmd)?;
+        let tv = self.ctx.submit_one(cmd)?;
+        self.ctx.wait_timeline(tv, 5_000_000_000)?;
+        Ok(tv)
+    }
+
+    /// Creates a host-visible BDA buffer usable for Vulkan indirect draws/dispatches.
+    pub fn create_indirect_buffer(&self, size: u64) -> Result<BdaBuffer, VkError> {
+        BdaBuffer::new_host_visible_with_usage(
+            Arc::clone(&self.ctx),
+            size,
+            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+        )
+    }
+
+    /// Creates a per-thread lock-free direct Vulkan command encoder.
+    pub fn new_encoder(&self) -> Result<VkCommandEncoder, VkError> {
+        VkCommandEncoder::new(Arc::clone(&self.ctx))
+    }
+
+    /// Clamps `job_count` 16-byte indirect argument entries (`args_bda`) against
+    /// per-job unsigned bounds (`limits_bda`) on Vulkan compute via native SPIR-V 1.6.
+    pub fn clamp_indirect_bda(
+        &self,
+        args_bda: u64,
+        limits_bda: u64,
+        job_count: u32,
+    ) -> Result<u64, VkError> {
+        const INDIRECT_CLAMP_KEY: u64 = 0x5649_434C_414D_5001;
+        if job_count == 0 {
+            return Ok(0);
+        }
+        let spv = emit_indirect_clamp_compute([64, 1, 1]);
+        let pipeline = self.pipelines.get_or_create_compute(
+            INDIRECT_CLAMP_KEY,
+            &spv.words,
+            spv.push_constant_size,
+        )?;
+        let mut enc = self.new_encoder()?;
+        enc.begin()?;
+        let pc = ComputePushConstants {
+            arg0: args_bda,
+            arg1: limits_bda,
+            count: job_count,
+            ..Default::default()
+        };
+        let groups = [job_count.div_ceil(64), 1, 1];
+        enc.dispatch_bda(&pipeline, &pc, groups)?;
+        enc.compute_to_indirect_barrier()?;
+        let cmd = enc.finish()?;
         let tv = self.ctx.submit_one(cmd)?;
         self.ctx.wait_timeline(tv, 5_000_000_000)?;
         Ok(tv)

@@ -115,7 +115,12 @@ pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 0x0000_0008;
 pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
 pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 0x0000_0020;
+pub const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: VkFlags = 0x0000_0040;
+pub const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: VkFlags = 0x0000_0080;
+pub const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 0x0000_0100;
 pub const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: VkFlags = 0x0002_0000;
+pub const VK_INDEX_TYPE_UINT16: u32 = 0;
+pub const VK_INDEX_TYPE_UINT32: u32 = 1;
 pub const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
 
 pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
@@ -158,6 +163,8 @@ pub const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
 pub const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
 pub const VK_COLOR_COMPONENT_RGBA: VkFlags = 0x0000_000F;
 
+pub const VK_PRESENT_MODE_IMMEDIATE_KHR: u32 = 0;
+pub const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1;
 pub const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
 pub const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
 
@@ -178,10 +185,12 @@ pub const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x0000_0001;
 
 pub const VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT: VkFlags64 = 0x0000_0001;
+pub const VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT: VkFlags64 = 0x0000_0002;
 pub const VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT: VkFlags64 = 0x0000_0400;
 pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: VkFlags64 = 0x0000_0800;
 pub const VK_PIPELINE_STAGE_2_TRANSFER_BIT: VkFlags64 = 0x0000_1000;
 pub const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: VkFlags64 = 0x0001_0000;
+pub const VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT: VkFlags64 = 0x0000_0001;
 pub const VK_ACCESS_2_SHADER_READ_BIT: VkFlags64 = 0x0000_0020;
 pub const VK_ACCESS_2_SHADER_WRITE_BIT: VkFlags64 = 0x0000_0040;
 pub const VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT: VkFlags64 = 0x0000_0100;
@@ -1017,6 +1026,41 @@ pub struct VkSwapchainCreateInfoKHR {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VkBufferCopy {
+    pub srcOffset: VkDeviceSize,
+    pub dstOffset: VkDeviceSize,
+    pub size: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VkDrawIndirectCommand {
+    pub vertexCount: u32,
+    pub instanceCount: u32,
+    pub firstVertex: u32,
+    pub firstInstance: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VkDrawIndexedIndirectCommand {
+    pub indexCount: u32,
+    pub instanceCount: u32,
+    pub firstIndex: u32,
+    pub vertexOffset: i32,
+    pub firstInstance: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VkDispatchIndirectCommand {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+#[repr(C)]
 pub struct VkPresentInfoKHR {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -1308,6 +1352,67 @@ pub type PFN_vkCmdDraw = unsafe extern "system" fn(
     firstVertex: u32,
     firstInstance: u32,
 );
+pub type PFN_vkCmdDrawIndirect = unsafe extern "system" fn(
+    commandBuffer: VkCommandBuffer,
+    buffer: VkBuffer,
+    offset: VkDeviceSize,
+    drawCount: u32,
+    stride: u32,
+);
+pub type PFN_vkCmdDrawIndexedIndirect = unsafe extern "system" fn(
+    commandBuffer: VkCommandBuffer,
+    buffer: VkBuffer,
+    offset: VkDeviceSize,
+    drawCount: u32,
+    stride: u32,
+);
+pub type PFN_vkCmdDispatchIndirect = unsafe extern "system" fn(
+    commandBuffer: VkCommandBuffer,
+    buffer: VkBuffer,
+    offset: VkDeviceSize,
+);
+pub type PFN_vkCmdBindIndexBuffer = unsafe extern "system" fn(
+    commandBuffer: VkCommandBuffer,
+    buffer: VkBuffer,
+    offset: VkDeviceSize,
+    indexType: u32,
+);
+pub type PFN_vkCmdCopyBuffer = unsafe extern "system" fn(
+    commandBuffer: VkCommandBuffer,
+    srcBuffer: VkBuffer,
+    dstBuffer: VkBuffer,
+    regionCount: u32,
+    pRegions: *const VkBufferCopy,
+);
+pub type PFN_vkCreateSwapchainKHR = unsafe extern "system" fn(
+    device: VkDevice,
+    pCreateInfo: *const VkSwapchainCreateInfoKHR,
+    pAllocator: *const VkAllocationCallbacks,
+    pSwapchain: *mut VkSwapchainKHR,
+) -> VkResult;
+pub type PFN_vkDestroySwapchainKHR = unsafe extern "system" fn(
+    device: VkDevice,
+    swapchain: VkSwapchainKHR,
+    pAllocator: *const VkAllocationCallbacks,
+);
+pub type PFN_vkGetSwapchainImagesKHR = unsafe extern "system" fn(
+    device: VkDevice,
+    swapchain: VkSwapchainKHR,
+    pSwapchainImageCount: *mut u32,
+    pSwapchainImages: *mut VkImage,
+) -> VkResult;
+pub type PFN_vkAcquireNextImageKHR = unsafe extern "system" fn(
+    device: VkDevice,
+    swapchain: VkSwapchainKHR,
+    timeout: u64,
+    semaphore: VkSemaphore,
+    fence: VkFence,
+    pImageIndex: *mut u32,
+) -> VkResult;
+pub type PFN_vkQueuePresentKHR = unsafe extern "system" fn(
+    queue: VkQueue,
+    pPresentInfo: *const VkPresentInfoKHR,
+) -> VkResult;
 pub type PFN_vkCmdCopyImageToBuffer = unsafe extern "system" fn(
     commandBuffer: VkCommandBuffer,
     srcImage: VkImage,
@@ -1536,6 +1641,11 @@ pub struct DeviceFns {
     pub cmd_set_viewport: PFN_vkCmdSetViewport,
     pub cmd_set_scissor: PFN_vkCmdSetScissor,
     pub cmd_draw: PFN_vkCmdDraw,
+    pub cmd_draw_indirect: PFN_vkCmdDrawIndirect,
+    pub cmd_draw_indexed_indirect: PFN_vkCmdDrawIndexedIndirect,
+    pub cmd_dispatch_indirect: PFN_vkCmdDispatchIndirect,
+    pub cmd_bind_index_buffer: PFN_vkCmdBindIndexBuffer,
+    pub cmd_copy_buffer: PFN_vkCmdCopyBuffer,
     pub cmd_copy_image_to_buffer: PFN_vkCmdCopyImageToBuffer,
     pub create_descriptor_set_layout: PFN_vkCreateDescriptorSetLayout,
     pub destroy_descriptor_set_layout: PFN_vkDestroyDescriptorSetLayout,
@@ -1610,6 +1720,11 @@ impl DeviceFns {
             cmd_set_viewport: load!(c"vkCmdSetViewport"),
             cmd_set_scissor: load!(c"vkCmdSetScissor"),
             cmd_draw: load!(c"vkCmdDraw"),
+            cmd_draw_indirect: load!(c"vkCmdDrawIndirect"),
+            cmd_draw_indexed_indirect: load!(c"vkCmdDrawIndexedIndirect"),
+            cmd_dispatch_indirect: load!(c"vkCmdDispatchIndirect"),
+            cmd_bind_index_buffer: load!(c"vkCmdBindIndexBuffer"),
+            cmd_copy_buffer: load!(c"vkCmdCopyBuffer"),
             cmd_copy_image_to_buffer: load!(c"vkCmdCopyImageToBuffer"),
             create_descriptor_set_layout: load!(c"vkCreateDescriptorSetLayout"),
             destroy_descriptor_set_layout: load!(c"vkDestroyDescriptorSetLayout"),
@@ -1618,6 +1733,43 @@ impl DeviceFns {
             allocate_descriptor_sets: load!(c"vkAllocateDescriptorSets"),
             update_descriptor_sets: load!(c"vkUpdateDescriptorSets"),
             cmd_bind_descriptor_sets: load!(c"vkCmdBindDescriptorSets"),
+        })
+    }
+}
+
+pub struct WsiDeviceFns {
+    pub create_swapchain_khr: PFN_vkCreateSwapchainKHR,
+    pub destroy_swapchain_khr: PFN_vkDestroySwapchainKHR,
+    pub get_swapchain_images_khr: PFN_vkGetSwapchainImagesKHR,
+    pub acquire_next_image_khr: PFN_vkAcquireNextImageKHR,
+    pub queue_present_khr: PFN_vkQueuePresentKHR,
+}
+
+impl WsiDeviceFns {
+    /// # Safety
+    /// `device` must be a valid `VkDevice` created with `VK_KHR_swapchain` enabled.
+    pub unsafe fn load(
+        loader: &VulkanLoader,
+        instance: VkInstance,
+        device: VkDevice,
+    ) -> Result<Self, String> {
+        let get_dev: PFN_vkGetDeviceProcAddr =
+            unsafe { loader.instance_fn(instance, c"vkGetDeviceProcAddr")? };
+        macro_rules! load_khr {
+            ($sym:expr) => {{
+                let ptr = unsafe { get_dev(device, $sym.as_ptr()) };
+                if ptr.is_null() {
+                    return Err(format!("missing WSI device fn {:?}", $sym));
+                }
+                unsafe { std::mem::transmute_copy(&ptr) }
+            }};
+        }
+        Ok(Self {
+            create_swapchain_khr: load_khr!(c"vkCreateSwapchainKHR"),
+            destroy_swapchain_khr: load_khr!(c"vkDestroySwapchainKHR"),
+            get_swapchain_images_khr: load_khr!(c"vkGetSwapchainImagesKHR"),
+            acquire_next_image_khr: load_khr!(c"vkAcquireNextImageKHR"),
+            queue_present_khr: load_khr!(c"vkQueuePresentKHR"),
         })
     }
 }

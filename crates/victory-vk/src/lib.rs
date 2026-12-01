@@ -15,7 +15,7 @@ pub use device::{BdaBuffer, VkDeviceContext};
 pub use encoder::{VkCommandEncoder, VkPipelineCache};
 pub use pool::ThreadCommandPool;
 pub use render::{GraphicsPipeline, RenderTarget};
-pub use swapchain::SwapchainConfig;
+pub use swapchain::{SwapchainConfig, VkSwapchain};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VkError {

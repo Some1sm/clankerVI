@@ -120,6 +120,7 @@ pub const GLSL_CEIL: u32 = 9;
 pub const GLSL_SQRT: u32 = 31;
 pub const GLSL_INVERSE_SQRT: u32 = 32;
 pub const GLSL_FMIN: u32 = 37;
+pub const GLSL_UMIN: u32 = 38;
 pub const GLSL_FMAX: u32 = 40;
 pub const GLSL_FCLAMP: u32 = 43;
 pub const GLSL_FMA: u32 = 50;

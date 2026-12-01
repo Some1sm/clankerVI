@@ -136,6 +136,26 @@ impl ComputePipeline {
         pc: &ComputePushConstants,
         groups: [u32; 3],
     ) {
+        self.cmd_bind_state(cmd, pc);
+        unsafe {
+            (self.ctx.fns.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+        }
+    }
+
+    pub fn cmd_bind_and_dispatch_indirect(
+        &self,
+        cmd: VkCommandBuffer,
+        pc: &ComputePushConstants,
+        indirect_buf: &crate::device::BdaBuffer,
+        offset: u64,
+    ) {
+        self.cmd_bind_state(cmd, pc);
+        unsafe {
+            (self.ctx.fns.cmd_dispatch_indirect)(cmd, indirect_buf.buffer, offset);
+        }
+    }
+
+    fn cmd_bind_state(&self, cmd: VkCommandBuffer, pc: &ComputePushConstants) {
         unsafe {
             (self.ctx.fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline);
             if self.push_size > 0 {
@@ -148,7 +168,6 @@ impl ComputePipeline {
                     (pc as *const ComputePushConstants).cast::<c_void>(),
                 );
             }
-            (self.ctx.fns.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
         }
     }
 

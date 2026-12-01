@@ -5,8 +5,14 @@ use std::sync::{Arc, RwLock};
 
 use crate::VkError;
 use crate::compute::{ComputePipeline, ComputePushConstants};
-use crate::device::VkDeviceContext;
-use crate::ffi::VkCommandBuffer;
+use crate::device::{BdaBuffer, VkDeviceContext};
+use crate::ffi::{
+    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+    VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+    VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, VkBufferCopy, VkCommandBuffer, VkDependencyInfo,
+    VkMemoryBarrier2,
+};
 use crate::pool::ThreadCommandPool;
 use crate::render::{GraphicsPipeline, RenderTarget};
 
@@ -76,6 +82,7 @@ impl VkPipelineCache {
 
 /// Per-thread lock-free direct Vulkan 1.4 command encoder for parallel recording.
 pub struct VkCommandEncoder {
+    ctx: Arc<VkDeviceContext>,
     pool: ThreadCommandPool,
     active: Option<VkCommandBuffer>,
     pub draw_calls: u64,
@@ -87,8 +94,10 @@ unsafe impl Send for VkCommandEncoder {}
 
 impl VkCommandEncoder {
     pub fn new(ctx: Arc<VkDeviceContext>) -> Result<Self, VkError> {
+        let pool = ThreadCommandPool::new(Arc::clone(&ctx))?;
         Ok(Self {
-            pool: ThreadCommandPool::new(ctx)?,
+            ctx,
+            pool,
             active: None,
             draw_calls: 0,
             dispatches: 0,
@@ -159,6 +168,141 @@ impl VkCommandEncoder {
             .active
             .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
         pipeline.cmd_compute_barrier(cmd);
+        Ok(())
+    }
+
+    /// Inserts a `COMPUTE_SHADER -> DRAW_INDIRECT` barrier so clamped indirect arguments
+    /// written by compute shaders are visible to subsequent indirect draws and dispatches.
+    pub fn compute_to_indirect_barrier(&mut self) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        let barrier = VkMemoryBarrier2 {
+            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            pNext: std::ptr::null(),
+            srcStageMask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            srcAccessMask: VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            dstStageMask: VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            dstAccessMask: VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+        };
+        let dep = VkDependencyInfo {
+            sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            pNext: std::ptr::null(),
+            dependencyFlags: 0,
+            memoryBarrierCount: 1,
+            pMemoryBarriers: &barrier,
+            bufferMemoryBarrierCount: 0,
+            pBufferMemoryBarriers: std::ptr::null(),
+            imageMemoryBarrierCount: 0,
+            pImageMemoryBarriers: std::ptr::null(),
+        };
+        unsafe { (self.ctx.fns.cmd_pipeline_barrier2)(cmd, &dep) };
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indirect(
+        &mut self,
+        pipeline: &GraphicsPipeline,
+        pc: &ComputePushConstants,
+        indirect_buf: &BdaBuffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        pipeline.cmd_bind_and_draw_indirect(
+            cmd,
+            pc,
+            indirect_buf,
+            offset,
+            draw_count,
+            stride,
+            width,
+            height,
+        );
+        self.draw_calls += u64::from(draw_count);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed_indirect(
+        &mut self,
+        pipeline: &GraphicsPipeline,
+        pc: &ComputePushConstants,
+        indirect_buf: &BdaBuffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        pipeline.cmd_bind_and_draw_indexed_indirect(
+            cmd,
+            pc,
+            indirect_buf,
+            offset,
+            draw_count,
+            stride,
+            width,
+            height,
+        );
+        self.draw_calls += u64::from(draw_count);
+        Ok(())
+    }
+
+    pub fn dispatch_indirect(
+        &mut self,
+        pipeline: &ComputePipeline,
+        pc: &ComputePushConstants,
+        indirect_buf: &BdaBuffer,
+        offset: u64,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        pipeline.cmd_bind_and_dispatch_indirect(cmd, pc, indirect_buf, offset);
+        self.dispatches += 1;
+        Ok(())
+    }
+
+    pub fn bind_index_buffer(
+        &mut self,
+        buf: &BdaBuffer,
+        offset: u64,
+        index_type: u32,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        unsafe { (self.ctx.fns.cmd_bind_index_buffer)(cmd, buf.buffer, offset, index_type) };
+        Ok(())
+    }
+
+    pub fn copy_buffer(
+        &mut self,
+        src: &BdaBuffer,
+        dst: &BdaBuffer,
+        src_off: u64,
+        dst_off: u64,
+        size: u64,
+    ) -> Result<(), VkError> {
+        let cmd = self
+            .active
+            .ok_or_else(|| VkError::Unsupported("encoder not begun".into()))?;
+        let region = VkBufferCopy {
+            srcOffset: src_off,
+            dstOffset: dst_off,
+            size,
+        };
+        unsafe { (self.ctx.fns.cmd_copy_buffer)(cmd, src.buffer, dst.buffer, 1, &region) };
         Ok(())
     }
 
