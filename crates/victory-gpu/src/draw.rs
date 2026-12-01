@@ -715,7 +715,7 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
-const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+const RECHECK_FRAMES: [u64; 5] = [12, 40, 120, 360, 900];
 
 /// How often a texture uploaded from memory that read all zeros is looked
 /// at again: after this many frames, then twice, four and eight times that,
@@ -724,7 +724,7 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// later; its host copy kept the zeros until the next of the usual looks
 /// (up to 400 frames apart), a black surface under the layers drawn over
 /// it. A look reads 48 KiB.
-const BLANK_RECHECK_FRAMES: u64 = 8;
+const BLANK_RECHECK_FRAMES: u64 = 16;
 
 /// Since the start: whole uploads of textures picked by index from memory
 /// that read all zeros, and of those found filled by a later look.
@@ -3434,7 +3434,7 @@ impl State {
                 let trusted = pages.is_some()
                     && prior.is_some_and(|since| since != 0)
                     && !notified
-                    && !(frame + u64::from(index)).is_multiple_of(120);
+                    && !(frame + u64::from(index)).is_multiple_of(360);
                 let (same, blank) = if trusted {
                     (true, false)
                 } else if notified {

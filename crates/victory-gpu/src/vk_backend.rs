@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use victory_vk::{BindlessHeap, VkDeviceContext};
+use victory_vk::{BindlessHeap, VkDeviceContext, VkPipelineCache};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuBackend {
@@ -26,6 +26,7 @@ impl GpuBackend {
 pub struct VulkanBackendState {
     pub ctx: Arc<VkDeviceContext>,
     pub heap: BindlessHeap,
+    pub pipelines: VkPipelineCache,
 }
 
 static VK_STATE: OnceLock<Option<VulkanBackendState>> = OnceLock::new();
@@ -60,7 +61,12 @@ pub fn get() -> Option<&'static VulkanBackendState> {
 fn init_inner() -> Result<VulkanBackendState, victory_vk::VkError> {
     let ctx = VkDeviceContext::new_compute_only()?;
     let heap = BindlessHeap::new(Arc::clone(&ctx), 4096, 256)?;
-    Ok(VulkanBackendState { ctx, heap })
+    let pipelines = VkPipelineCache::new(Arc::clone(&ctx));
+    Ok(VulkanBackendState {
+        ctx,
+        heap,
+        pipelines,
+    })
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 pub mod compute;
 pub mod descriptors;
 pub mod device;
+pub mod encoder;
 pub mod ffi;
 pub mod pool;
 pub mod render;
@@ -11,6 +12,7 @@ pub mod swapchain;
 pub use compute::{ComputePipeline, ComputePushConstants};
 pub use descriptors::BindlessHeap;
 pub use device::{BdaBuffer, VkDeviceContext};
+pub use encoder::{VkCommandEncoder, VkPipelineCache};
 pub use pool::ThreadCommandPool;
 pub use render::{GraphicsPipeline, RenderTarget};
 pub use swapchain::SwapchainConfig;

@@ -92,15 +92,22 @@ class LauncherConfig:
         SETTINGS_FILE.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
 
 
+def safe_resolution_for_console(console: str, resolution: str) -> str:
+    if console == "series-s" and resolution in ("2560x1440", "3840x2160"):
+        return "1920x1080"
+    return resolution
+
+
 def build_command(cfg: LauncherConfig) -> list[str]:
     """Build the `./scripts/play-proton.sh` command for `cfg`."""
     console_flag = "s" if cfg.console == "series-s" else "x"
+    res = safe_resolution_for_console(cfg.console, cfg.resolution)
     cmd = [
         str(PLAY_SCRIPT),
         "--exe",
         cfg.exe.strip(),
         "--res",
-        cfg.resolution,
+        res,
         "--build",
         cfg.build,
         "--console",
@@ -243,7 +250,8 @@ class LauncherApp:
 
         self._combo(card, 1, 0, "Resolution:", self.var_res, RESOLUTIONS)
         self._combo(card, 1, 2, "Build:", self.var_build, BUILDS)
-        self._combo(card, 2, 0, "Console:", self.var_console, CONSOLES)
+        console_cb = self._combo(card, 2, 0, "Console:", self.var_console, CONSOLES)
+        console_cb.bind("<<ComboboxSelected>>", self._on_console_change)
         self._combo(card, 2, 2, "VRAM Room (MB):", self.var_vram, VRAM_ROOMS)
         self._combo(card, 3, 0, "Log Level:", self.var_log, LOG_LEVELS)
 
@@ -302,10 +310,18 @@ class LauncherApp:
         self.log_text.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
 
-    def _combo(self, parent, row: int, col: int, label: str, var, values: list[str]) -> None:
+    def _combo(self, parent, row: int, col: int, label: str, var, values: list[str]):
         padx = (14, 8) if col > 0 else (0, 8)
         self.ttk.Label(parent, text=label).grid(row=row, column=col, sticky="w", padx=padx, pady=4)
-        self.ttk.Combobox(parent, textvariable=var, values=values, state="readonly").grid(row=row, column=col + 1, sticky="ew", pady=4)
+        cb = self.ttk.Combobox(parent, textvariable=var, values=values, state="readonly")
+        cb.grid(row=row, column=col + 1, sticky="ew", pady=4)
+        return cb
+
+    def _on_console_change(self, _event=None) -> None:
+        safe = safe_resolution_for_console(self.var_console.get(), self.var_res.get())
+        if safe != self.var_res.get():
+            self.var_res.set(safe)
+            self.var_status.set("Series S capped to 1920x1080 (prevents 1440p pool assertion)")
 
     def _on_fg_toggle(self) -> None:
         if self.var_fg.get():

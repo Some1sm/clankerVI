@@ -795,9 +795,18 @@ const JOINED: usize = 10;
 /// How many submissions may be in the line when a submit call returns.
 const RUNS_MOST: usize = 64;
 
-/// How many presents may be in the line when a present call returns (1: the
-/// frame before is sent, this one may not be).
-const FRAMES_MOST: usize = 1;
+/// How many presents may be in the line when a present call returns (2 lets the
+/// title's CPU thread overlap recording frame N+1 while sender presents frame N;
+/// override with `VICTORY_FRAMES_MOST=1..4`).
+fn frames_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_FRAMES_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(2, |n| n.clamp(1, 4))
+    })
+}
 
 thread_local! {
     /// This is the thread that does what is in the line.
@@ -836,7 +845,7 @@ fn lane() -> &'static Lane<Job> {
             ));
         }
         tracing::info!(
-            frames = FRAMES_MOST,
+            frames = frames_most(),
             runs = RUNS_MOST,
             "submissions are prepared and sent by a thread of ours, not by the thread that submits"
         );
@@ -983,7 +992,7 @@ pub(super) fn present(
     lane().push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(FRAMES_MOST);
+    LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
