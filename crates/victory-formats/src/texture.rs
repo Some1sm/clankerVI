@@ -903,7 +903,7 @@ fn copy_runs<const N: usize, const DETILE: bool>(
 /// (4 for block compression), and whether its stencil is a second plane
 /// (the GPU keeps depth and stencil apart).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Format {
+pub struct Format {
     pub bytes: u32,
     pub block: u32,
     pub stencil: bool,
@@ -914,7 +914,7 @@ pub(crate) struct Format {
 ///
 /// shortcut: those formats have no layout here; add them when a title uses
 /// one.
-pub(crate) fn format(dxgi: u32) -> Option<Format> {
+pub fn format(dxgi: u32) -> Option<Format> {
     let (bytes, block, stencil) = match dxgi {
         1..=4 => (16, 1, false),
         9..=18 => (8, 1, false),

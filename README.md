@@ -21,7 +21,7 @@ Measured at **2560x1440** (Series X profile, FSR `3.1.6` scale `0.50`, `VICTORY_
 |---|---:|---:|---|
 | **RT OFF** (`8T` refresh, `512`-job batch, FSR `3.1.6`) | **`36.5–38.5 FPS`** (`6.2k–7.0k` draws)<br>**`33.6–35.9 FPS`** (`7.6k–8.1k` draws) | `26.0–27.4 ms`<br>`27.8–29.8 ms` | `FSR 3.1.6` saves **`5.45 ms/frame`** outdoors vs. emulated FSR `4.1.1` on RDNA 3 |
 | **RT ON — Software BVH** (`VICTORY_HW_BVH=0`) | `3.5–3.7 FPS` | `271–289 ms` | Fallback shader-emulated BVH box/triangle math |
-| **RT ON — HW `RADV.bvh64` + `VICTORY_BVH_IN_PLACE=1`** | **`30.6–31.7 FPS`** (`7.8k–8.0k` draws) | **`31.6–32.7 ms`** | **8.4× faster than SW BVH**; eliminates 126 ms page-fault sawtooth (`idle_ms = 0.0–0.1 ms`) |
+| **RT ON — HW `RADV.bvh64` + `VICTORY_BVH_IN_PLACE=1`** | **`30.6–32.57 FPS`** (`7.8k–8.5k` draws)<br>**`39.7–41.3 FPS`** (`4.3k` draws) | **`30.7–32.7 ms`**<br>`24.2–25.2 ms` | **`8.4×` faster than SW BVH**; with `VICTORY_HOT_OPEN=4` + parallel prep (`WIDE_PLAN_STEPS=128`, `Batch::fill(32,16)`), `preparing_ms` drops from `7.4–15.9 ms` to **`2.03 ms`** at `8.5k` draws (`115s` RT ON run, zero `0x887A0005`) |
 
 ## Key Implemented Features
 
@@ -47,7 +47,19 @@ Measured at **2560x1440** (Series X profile, FSR `3.1.6` scale `0.50`, `VICTORY_
 - **`victory-vk` Full Command-Stream Playback (`crates/victory-vk`)** *(zero external runtime crates)*:
   - `VkDeviceContext::new_with_wsi()` (`device.rs`), `DepthTarget::new_d32f` + `SampledTexture::new_rgba8` + `GraphicsPipelineDesc` + `cmd_begin_rendering_mrt` (`render.rs`), `BindlessHeap` (`descriptors.rs`), `VkCommandEncoder` + `VkPipelineCache` (`encoder.rs`), `VkSwapchain` (`swapchain.rs`), and `VkResourceRegistry` / `VkCmd` / `VkCommandPlayer` (`playback.rs`) wired into [crates/victory-gpu/src/vk_backend.rs](crates/victory-gpu/src/vk_backend.rs).
   - Verified live on **AMD Radeon RX 7900 XTX** (`13 passed; 0 failed` across all 7 `victory-vk` integration suites): `rdna2_compiler_suite` (**105.0 µs** compile, **0.34 ms** 1M FMA), `direct_executor` (10,000 draws in **1.28 ms**), `indirect_clamp`, `hw_bvh64`, and `gameplay_playback` (end-to-end Structured-IR RDNA2 VS + bindless texture upload + SPIR-V indirect clamp + 2-MRT & `D32_SFLOAT` depth occlusion pass on hardware).
-- **Scope Note**: In full GTA 6 gameplay, `victory-gpu` still relies on the D3D12/`vkd3d-proton` runtime (`109k+` lines) for full title command lists (`VICTORY_BACKEND=vulkan` initializes `victory-vk` alongside D3D12, and title compute shaders carrying D3D12 resource tables fall back to DXIL cleanly); all 13 `victory-vk` + Structured-IR graphics/bindless/MRT/depth/indirect tests execute end-to-end natively on RX 7900 XTX silicon.
+- **Scope Note**: In full GTA 6 gameplay, the active runtime (`crates/victory-gpu`) still executes through D3D12/`vkd3d-proton` (`VICTORY_BACKEND=vulkan` initializes `victory-vk` alongside D3D12, and all `13` `victory-vk` tests run natively on RX 7900 XTX silicon). Additionally, the standalone native Vulkan rewrite from **VKtory** is integrated under `greenfield/` (see below) for direct Unix-side `vkback` builds and testing.
+
+### Imported `VKtory` Native Vulkan Rewrite (`greenfield/`) & `macbox-gdk` Optimizations
+- **`VKtory` Greenfield Native Vulkan Stack (`greenfield/`)**:
+  - Imported `greenfield/{umem,vkback,frame,vicrec,wine/{umem-unix,vkback-unix},vkback/translate}` along with `RenderXor` (`victory_formats::xor` for `SW_64KB_R_X`) and `victory_shader::emit` flat-window / vkback constants (`TITLE_ADDRESS_BITS`, `FLAT_SLICE_BITS`, `FLAT_VIEWS`, `FLAT_VIEW_BYTES`, `VKBACK_RAW_VIEWS`, `set_vkback_host`).
+  - Added `shaderc` (`glslc`) + `cmake` + `libxcb` runtime path in [shell.nix](shell.nix) and [scripts/build-vkback.sh](scripts/build-vkback.sh) to build `target/vkback/{libvkback_unix.so,vk-store,translate-dir,rect-gs}`.
+- **`macbox-gdk` CPU & Loader Optimizations**:
+  - **`clzero` Clear-Loop Translator** ([crates/victory-loader/src/clzero.rs](crates/victory-loader/src/clzero.rs), hooked in [apps/victory/src/run.rs](apps/victory/src/run.rs)): detects `!host_supports_clzero()` on non-CLZERO CPUs and translates Zen 2 `clzero` 64-byte clearing loops into standard stores at image load (`VICTORY_TRANSLATE_CLZERO=0|1`).
+  - **Hot View Block Streak Tracking (`VICTORY_HOT_OPEN`)** ([crates/victory-gpu/src/watch.rs](crates/victory-gpu/src/watch.rs)): blocks faulting on `k` (`2..=64`) consecutive frames stay open without per-frame `VirtualProtect` re-guarding for `128` frames, cutting `preparing_ms` down to `2.03 ms` in-world (`VICTORY_HOT_OPEN=4`).
+- **Profilers, Parallel Prep & Experimental BDA/SPIR-V**:
+  - **Sampled Per-Shader GPU Timestamp Profiler** ([crates/victory-gpu/src/host/gpu_profile.rs](crates/victory-gpu/src/host/gpu_profile.rs), hooked across all 5 draw/dispatch/mesh/indirect sites in [draw.rs](crates/victory-gpu/src/draw.rs)): zero-overhead when off; `VICTORY_GPU_PROFILE=1` (`VICTORY_GPU_PROFILE_SAMPLE=32` default) ranks Top 25 GPU pipelines in `ms/f`.
+  - **Release Prep Breakdown & Parallel Prep** ([crates/victory-gpu/src/host.rs](crates/victory-gpu/src/host.rs)): `VICTORY_PREP_PROFILE=1` logs `lock_pre/ask/front/steps/fill/flush/card/heaps/send`; lowered `WIDE_PLAN_STEPS=128` and `Batch::fill(32, 16)`, added `HostList::prelude()` fast path, and parallelized `batch.placed` shadow copies via `shadow::wide_each`.
+  - **Direct RDNA2 → SPIR-V Set 102 ABI & Gated Direct BDA**: updated [spirv/ir_bridge.rs](crates/victory-shader/src/spirv/ir_bridge.rs) and [pipeline.rs](crates/victory-gpu/src/pipeline.rs) for `VK_EXT_descriptor_heap` Set 102 Binding 0 (`VICTORY_DIRECT_SPIRV=1`, `VICTORY_DIRECT_SPIRV_HASHES`); added opt-in `VICTORY_DIRECT_BDA=1` (`OP_BDA_LOAD_U32X4`/`OP_BDA_STORE_U32X4` in [patches/dxil-spirv.patch](patches/dxil-spirv.patch), gated on `MEMORY_IN_PLACE`, off by default because sparse VA accesses trigger `0x887A0005` on unmapped ranges).
 
 ## Quick Start (NixOS / Proton)
 
@@ -60,6 +72,9 @@ nix-shell --run "./scripts/build-proton.sh --drivers"
 # 2. Cross-build victory.exe (x86_64-pc-windows-msvc release profile)
 nix-shell --run "./scripts/build-proton.sh --profile release"
 
+# 2b. Optional: build imported VKtory native Vulkan unixlib & tools -> target/vkback/
+nix-shell --run "./scripts/build-vkback.sh"
+
 # 3. Launch the dark-mode GUI launcher (Play, warm-up progress bar, FSR/RT/Backend toggles)
 ./scripts/launch.sh
 ```
@@ -67,8 +82,11 @@ nix-shell --run "./scripts/build-proton.sh --profile release"
 ### Run Live RX 7900 XTX Vulkan 1.4 & SPIR-V 1.6 Tests
 
 ```sh
-# Validate shader & SPIR-V 1.6 modules via spirv-val --target-env vulkan1.4
-nix-shell --run "cargo test -p victory-shader --lib"
+# Validate shader & SPIR-V 1.6 modules and format crates
+nix-shell --run "cargo test -p victory-shader --lib && cargo test -p victory-formats --lib"
+
+# Run VKtory greenfield unit tests (frame, umem, vkback)
+nix-shell --run "cd greenfield && CARGO_TARGET_DIR=\$HOME/.cache/vt-greenfield cargo test -p vicrec -p frame -p umem -p vkback --lib"
 
 # Execute live RX 7900 XTX tests (10k draws, dynamicRendering, indirect clamp, hw_bvh64, CFG/LDS/atomics)
 VK_DRIVER_FILES="$HOME/.cache/victory-xmem/data/radeon_icd.json" \
@@ -114,7 +132,12 @@ Place user-supplied DLLs under `$VICTORY_XMEM_DIR/dlls/` (default `~/.cache/vict
 | `VICTORY_WARM_JOBS` | Parallel `victory.exe warm` cache worker count (default `2..=10`) |
 | `VICTORY_KEYS` | Timed auto key presses after boot (e.g. `20:Enter,25:Enter,30:Enter`) |
 | `VICTORY_BACKEND` | `d3d12` (default) or `vulkan` (initializes `victory-vk` Vulkan 1.4 backend alongside runtime) |
-| `VICTORY_DIRECT_SPIRV` | `0` (default) or `1` (pass self-contained RDNA2 → SPIR-V 1.6 compute modules straight through patched `vkd3d-proton`, falling back to DXIL) |
+| `VICTORY_DIRECT_SPIRV` / `VICTORY_DIRECT_SPIRV_HASHES` | `0` (default) or `1` (pass eligible RDNA2 → SPIR-V 1.6 compute modules straight through `vkd3d-proton` Set 102 ABI, optional CSV hash filter) |
+| `VICTORY_DIRECT_BDA` | `0` (default, stable) or `1` (opt-in experimental `OP_BDA_LOAD_U32X4`/`OP_BDA_STORE_U32X4` gated by `MEMORY_IN_PLACE`) |
+| `VICTORY_HOT_OPEN` | Consecutive-frame threshold (`2..=64`, e.g. `4`) to keep repeatedly written view blocks unguarded for 128 frames (`macbox-gdk` port) |
+| `VICTORY_TRANSLATE_CLZERO` | `0` (leave) or `1` (force) AMD `clzero` loop translation at image load (auto-enabled when `!host_supports_clzero()`) |
+| `VICTORY_GPU_PROFILE` / `VICTORY_GPU_PROFILE_SAMPLE` | Set `1` to enable release D3D12 timestamp profiling (Top-25 pipelines, default 1-in-`32` unbiased sampling; 0 overhead when off) |
+| `VICTORY_PREP_PROFILE` | Set `1` to log per-frame `preparing_ms` phase breakdown (`lock_pre`, `ask`, `front`, `steps`, `fill`, `flush`, `card`, `heaps`, `send`) |
 | `VICTORY_COALESCE_EXECUTE` / `VICTORY_JOINS` / `VICTORY_LATE_MOST` | Coalesce joined parts into one `ExecuteCommandLists` call (`1`), join limits (`12,64`), in-flight list limit (`384`) |
 | `VICTORY_VK_PLAYBACK_PROBE` | Set `1` with `VICTORY_BACKEND=vulkan` to run a live `VkCommandPlayer` indirect-clamp probe at startup |
 | `VICTORY_WARM_SKIP` / `VICTORY_WARM_USED` | Skip upfront PSO warming (`1`) or warm only `early-pipelines` (`1`); unset keeps full catalog pre-warm |
@@ -127,6 +150,8 @@ Place user-supplied DLLs under `$VICTORY_XMEM_DIR/dlls/` (default `~/.cache/vict
 GPL-3.0-or-later ([LICENSE](LICENSE)). Derived from:
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak & contributors
 - [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz ([docs/README-xmem.md](docs/README-xmem.md))
+- [VKtory](https://github.com/vktory6/VKtory) (imported `greenfield/` native Vulkan backend: `umem`, `vkback`, `frame`, `vicrec`, `vkback-unix`)
+- [macbox-gdk](https://github.com/0xjohnnydev/macbox-gdk) (`clzero` clear-loop translator & `HOT_OPEN` hot-page write-watch optimization)
 - Valhalla fork features by Slaktarn (FidelityFX FSR 4 / Frame Generation / mouse look)
 
 This repository is not affiliated with Microsoft, AMD, Valve, or any game publisher. Use only with titles you own.

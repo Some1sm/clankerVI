@@ -1,0 +1,15 @@
+# Native Linux tool (separate workspace, not part of victory.exe's): translates console shader
+# containers with the CURRENT victory-shader, same host settings as the RX 9070 XT run.
+[package]
+name = "translate-dir"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# `diagnostics`: VICTORY_SHADER_LOOP_LIMIT is honoured, as on the PE side (victory-shader's
+# loop_limit reads it only with this feature; without, translated loops ran to 2^20).
+victory-shader = { path = "../../../crates/victory-shader", features = ["diagnostics"] }
+rayon = "1"
+
+[workspace]

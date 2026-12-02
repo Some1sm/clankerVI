@@ -842,7 +842,13 @@ fn create() -> windows::core::Result<Host> {
                     || std::env::var_os("VICTORY_HW_BVH").is_some_and(|v| v == "1"))
                 && !std::env::var_os("VICTORY_HW_BVH").is_some_and(|v| v == "0");
             victory_shader::emit::set_host_bvh64(hw_bvh);
-            tracing::info!(hw_bvh, "hardware RADV.bvh64 ray-tracing node test");
+            let direct_bda = hw_bvh && std::env::var_os("VICTORY_DIRECT_BDA").is_some_and(|v| v == "1");
+            victory_shader::emit::set_host_direct_bda(direct_bda);
+            tracing::info!(
+                hw_bvh,
+                direct_bda,
+                "hardware RADV.bvh64 ray-tracing & direct BDA global memory"
+            );
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -3230,6 +3236,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod awake;
+pub(crate) mod gpu_profile;
 pub(crate) mod image_fence;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
@@ -3984,7 +3991,6 @@ impl Host {
         parts: &[usize],
         late: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
-        #[cfg(feature = "diagnostics")]
         let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -4050,6 +4056,7 @@ impl Host {
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let started = crate::clock::Instant::now();
+        let prep_prof = prep_profile::Mark::start(called);
         #[cfg(feature = "diagnostics")]
         ahead.part(split::RECORDS);
         #[cfg(feature = "diagnostics")]
@@ -4090,12 +4097,14 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             split.part(split::ASK);
         }
+        prep_prof.part(prep_profile::ASK);
         // What flights in the air may write.
         let air = line().written.clone();
         #[cfg(feature = "diagnostics")]
         let feed_steps = spans::milestone();
         stage.next("submit: refreshes");
         batch.refresh_front(runs);
+        prep_prof.part(prep_profile::FRONT);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
         for list in runs {
@@ -4106,10 +4115,13 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        prep_prof.part(prep_profile::STEPS);
         batch.fill();
+        prep_prof.part(prep_profile::FILL);
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
+        prep_prof.part(prep_profile::FLUSH);
         #[cfg(feature = "diagnostics")]
         split.part(split::STEPS);
         #[cfg(feature = "diagnostics")]
@@ -4120,9 +4132,26 @@ impl Host {
         let card = self.card_before();
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
-        for (shadow, at, bytes) in batch.placed.drain(..) {
-            shadow.placed_copy(at, &bytes);
+        if batch.placed.len() >= 4 {
+            let mut groups: ByCopy<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>> =
+                ByCopy::default();
+            for item in batch.placed.drain(..) {
+                let key = std::sync::Arc::as_ptr(&item.0) as usize;
+                groups.entry(key).or_default().push(item);
+            }
+            let buckets: Vec<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>> =
+                groups.into_values().collect();
+            crate::shadow::wide_each(buckets.len(), move |i| {
+                for (shadow, at, bytes) in &buckets[i] {
+                    shadow.placed_copy(*at, bytes);
+                }
+            });
+        } else {
+            for (shadow, at, bytes) in batch.placed.drain(..) {
+                shadow.placed_copy(at, &bytes);
+            }
         }
+        prep_prof.part(prep_profile::CARD);
         #[cfg(feature = "diagnostics")]
         split.part(split::CARD);
         stage.next("submit: waiting for the heaps' records");
@@ -4133,6 +4162,7 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         crate::records::before_send();
+        prep_prof.part(prep_profile::HEAPS);
         #[cfg(feature = "diagnostics")]
         split.part(split::HEAPS);
         let prepared = crate::clock::Instant::now();
@@ -4199,6 +4229,7 @@ impl Host {
                     "a submission sent ahead could not be followed by a signal ({e})"
                 ));
             }
+            prep_prof.part(prep_profile::SEND);
             #[cfg(feature = "diagnostics")]
             split.part(split::SEND);
             for list in runs {
@@ -5092,6 +5123,43 @@ impl HostList {
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
+        // Fast path when there are no twin syncs, uploads, or arena card copies:
+        // avoid allocating `HashMap`/`Vec`s for copy transitions.
+        if syncs.is_empty() && uploads.is_empty() && !self.arena_uses.load(Ordering::Acquire) {
+            if states.is_empty() {
+                return None;
+            }
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> = states
+                .iter()
+                .filter_map(|(_, (first, last, copy))| {
+                    let real = copy.state.swap(*last, Ordering::Relaxed);
+                    (real != *first)
+                        .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+                })
+                .collect();
+            if barriers.is_empty() {
+                return None;
+            }
+            let Some(taken) = host().and_then(take_prelude) else {
+                fail(format_args!("no host list for a state prelude"));
+            };
+            // SAFETY: prelude list is idle; barriers point at live textures.
+            let recorded = unsafe {
+                taken
+                    .list
+                    .Reset(&taken.allocator.0, None)
+                    .and_then(|()| {
+                        taken.list.ResourceBarrier(&barriers);
+                        taken.list.Close()
+                    })
+            };
+            if let Err(e) = recorded {
+                fail(format_args!("a host state prelude did not record ({e})"));
+            }
+            let out = taken.list.cast().ok();
+            pooled.push(taken);
+            return out;
+        }
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
@@ -6031,6 +6099,88 @@ impl std::hash::Hasher for AddressHash {
     }
 }
 
+mod prep_profile {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) const LOCK_PRE: usize = 0;
+    pub(super) const ASK: usize = 1;
+    pub(super) const FRONT: usize = 2;
+    pub(super) const STEPS: usize = 3;
+    pub(super) const FILL: usize = 4;
+    pub(super) const FLUSH: usize = 5;
+    pub(super) const CARD: usize = 6;
+    pub(super) const HEAPS: usize = 7;
+    pub(super) const SEND: usize = 8;
+    const PARTS: usize = 9;
+
+    static COUNTERS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+    static SUBS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_PREP_PROFILE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+        })
+    }
+
+    pub(super) struct Mark(Option<std::cell::Cell<crate::clock::Instant>>);
+
+    impl Mark {
+        pub(super) fn start(called: crate::clock::Instant) -> Self {
+            if !on() {
+                return Self(None);
+            }
+            let now = crate::clock::Instant::now();
+            COUNTERS[LOCK_PRE].fetch_add((now - called).as_nanos() as u64, Ordering::Relaxed);
+            SUBS.fetch_add(1, Ordering::Relaxed);
+            Self(Some(std::cell::Cell::new(now)))
+        }
+
+        pub(super) fn part(&self, slot: usize) {
+            if let Some(prev) = &self.0 {
+                let now = crate::clock::Instant::now();
+                COUNTERS[slot].fetch_add((now - prev.replace(now)).as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn report(frames: f64) {
+        if !on() {
+            return;
+        }
+        let frames = frames.max(1.0);
+        let subs = SUBS.swap(0, Ordering::Relaxed) as f64 / frames;
+        let ms = [
+            COUNTERS[LOCK_PRE].swap(0, Ordering::Relaxed),
+            COUNTERS[ASK].swap(0, Ordering::Relaxed),
+            COUNTERS[FRONT].swap(0, Ordering::Relaxed),
+            COUNTERS[STEPS].swap(0, Ordering::Relaxed),
+            COUNTERS[FILL].swap(0, Ordering::Relaxed),
+            COUNTERS[FLUSH].swap(0, Ordering::Relaxed),
+            COUNTERS[CARD].swap(0, Ordering::Relaxed),
+            COUNTERS[HEAPS].swap(0, Ordering::Relaxed),
+            COUNTERS[SEND].swap(0, Ordering::Relaxed),
+        ]
+        .map(|ns| ns as f64 / 1e6 / frames);
+        tracing::info!(
+            "prep_profile (per frame, {:.1} subs/f): lock_pre={:.2}ms ask={:.2}ms front={:.2}ms steps={:.2}ms fill={:.2}ms flush={:.2}ms card={:.2}ms heaps={:.2}ms send={:.2}ms",
+            subs,
+            ms[0],
+            ms[1],
+            ms[2],
+            ms[3],
+            ms[4],
+            ms[5],
+            ms[6],
+            ms[7],
+            ms[8],
+        );
+    }
+}
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread's
 /// preparing, by part ([`split`]).
 #[cfg(feature = "diagnostics")]
@@ -6233,7 +6383,7 @@ fn front_spans(steps: impl Iterator<Item = (usize, usize, usize)>) -> Vec<(usize
 
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes
 /// each list's part beside the submitting thread (renderer port #6).
-const WIDE_PLAN_STEPS: usize = 1024;
+const WIDE_PLAN_STEPS: usize = 128;
 
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
@@ -6521,8 +6671,8 @@ impl Batch {
     /// The fills noted are done.
     fn fill(&mut self) {
         // Below this many the threads cost more than they save.
-        const FEW: usize = 96;
-        const PART: usize = 64;
+        const FEW: usize = 32;
+        const PART: usize = 16;
         if self.fills.is_empty() {
             return;
         }
@@ -7390,11 +7540,17 @@ impl Meter {
                 heap_buffer_ms = crate::two(picked_ms),
                 "frame"
             );
+            gpu_profile::report(frames);
+            prep_profile::report(frames);
             let native =
                 [0, 1, 2].map(|i| crate::device::NATIVE_COMPUTE[i].load(Ordering::Relaxed));
             let graphics =
                 [0, 1, 2].map(|i| crate::device::NATIVE_GRAPHICS[i].load(Ordering::Relaxed));
             if native.iter().chain(&graphics).any(|&n| n > 0) {
+                let spv_hits =
+                    crate::pipeline::host::DIRECT_SPIRV_STATS[0].load(Ordering::Relaxed);
+                let spv_fallbacks =
+                    crate::pipeline::host::DIRECT_SPIRV_STATS[1].load(Ordering::Relaxed);
                 tracing::info!(
                     target: "stats",
                     compute_made = native[0],
@@ -7403,6 +7559,8 @@ impl Meter {
                     graphics_started = graphics[0],
                     graphics_refused = graphics[1],
                     graphics_without = graphics[2],
+                    direct_spirv_hits = spv_hits,
+                    direct_spirv_fallbacks = spv_fallbacks,
                     "native_pipelines"
                 );
             }

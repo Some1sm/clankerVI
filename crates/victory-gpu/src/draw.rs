@@ -4087,7 +4087,17 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
+        let prof = crate::host::gpu_profile::before(&list.list);
         unsafe { list.list.Dispatch(x, y, z) };
+        if prof.is_some() {
+            crate::host::gpu_profile::after(
+                &list.list,
+                prof,
+                crate::host::gpu_profile::Stage::Compute,
+                p.pso.as_raw() as usize,
+                &p.name,
+            );
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4843,7 +4853,19 @@ impl State {
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         self.tiled(list, p, false, false, None);
                     }
+                    let prof = crate::host::gpu_profile::before(&list.list);
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    if prof.is_some()
+                        && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                    {
+                        crate::host::gpu_profile::after(
+                            &list.list,
+                            prof,
+                            crate::host::gpu_profile::Stage::Mesh,
+                            p.pso.as_raw() as usize,
+                            &p.name,
+                        );
+                    }
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
@@ -5133,10 +5155,22 @@ impl State {
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, false, None);
             }
+            let prof = crate::host::gpu_profile::before(&list.list);
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if prof.is_some()
+                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            {
+                crate::host::gpu_profile::after(
+                    &list.list,
+                    prof,
+                    crate::host::gpu_profile::Stage::Draw,
+                    p.pso.as_raw() as usize,
+                    &p.name,
+                );
+            }
             #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
@@ -5239,10 +5273,22 @@ impl State {
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, true, None);
             }
+            let prof = crate::host::gpu_profile::before(&list.list);
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if prof.is_some()
+                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            {
+                crate::host::gpu_profile::after(
+                    &list.list,
+                    prof,
+                    crate::host::gpu_profile::Stage::Draw,
+                    p.pso.as_raw() as usize,
+                    &p.name,
+                );
+            }
             #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
@@ -5603,6 +5649,7 @@ impl State {
             kind == INDEXED,
             Some((kind, stride, max, arguments, count)),
         );
+        let prof = crate::host::gpu_profile::before(&list.list);
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -5613,6 +5660,22 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        if prof.is_some() {
+            let stage = if kind == DISPATCH {
+                crate::host::gpu_profile::Stage::IndirectCompute
+            } else if kind == MESH {
+                crate::host::gpu_profile::Stage::IndirectMesh
+            } else {
+                crate::host::gpu_profile::Stage::IndirectDraw
+            };
+            crate::host::gpu_profile::after(
+                &list.list,
+                prof,
+                stage,
+                p.pso.as_raw() as usize,
+                &p.name,
+            );
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]

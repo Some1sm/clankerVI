@@ -22,11 +22,13 @@ pkgs.mkShell {
     git
     curl
     unzip
+    cmake
     meson
     ninja
     bison
     flex
     glslang
+    shaderc
     spirv-tools
     pkgsCross.mingwW64.stdenv.cc
     wineWow64Packages.staging
@@ -53,7 +55,7 @@ pkgs.mkShell {
     export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$HOME/.cache/vt-win}"
     export XWIN_CACHE_DIR="''${XWIN_CACHE_DIR:-$HOME/.cache/xwin}"
     export MINGW_PTHREADS_LIB="${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib"
-    export LD_LIBRARY_PATH="${pkgs.vulkan-loader}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="${pkgs.vulkan-loader}/lib:${pkgs.libxcb}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     echo "VIctory-xmem Proton cross-build shell ready."
     echo "  Build victory.exe     : ./scripts/build-proton.sh"
     echo "  Build patched drivers : ./scripts/build-proton.sh --drivers"

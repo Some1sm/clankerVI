@@ -215,36 +215,117 @@ impl Shader {
             .as_ref()
     }
 
-    /// Compiles a self-contained compute shader directly to native SPIR-V 1.6
-    /// when `VICTORY_DIRECT_SPIRV=1` is enabled and the program has no root
-    /// descriptor dependencies that require DXIL root-signature remapping.
-    pub(crate) fn direct_spirv_compute(&self) -> Option<Vec<u8>> {
-        if self.stage != "compute" || !direct_spirv_enabled() {
+    /// Compiles a supported compute shader directly to native SPIR-V 1.6 matching
+    /// `vkd3d-proton`'s `DescriptorSet = 102, Binding = 0` root-constant UBO ABI
+    /// when `VICTORY_DIRECT_SPIRV=1` is enabled.
+    pub(crate) fn direct_spirv_compute(
+        &self,
+        raw_va_count: u32,
+        translated: Option<&Translated>,
+    ) -> Option<Vec<u8>> {
+        if self.stage != "compute"
+            || !direct_spirv_enabled()
+            || !direct_spirv_hash_allowed(&self.hash)
+        {
             return None;
+        }
+        if let Some(t) = translated {
+            let ours_srv = |s: u8| {
+                s == victory_shader::emit::SLOT_MEMORY || s == victory_shader::emit::SLOT_STRIDES
+            };
+            let ours_uav = |u: u8| u == victory_shader::emit::SLOT_FAULTS;
+            if !t.host.root_cbvs.is_empty()
+                || t.host.root_srvs.iter().any(|&s| !ours_srv(s))
+                || t.host.root_uavs.iter().any(|&u| !ours_uav(u))
+            {
+                return None;
+            }
         }
         let c = victory_shader::Container::parse(&self.container).ok()?;
         let part = c
             .part(victory_shader::FourCC::DXIL)
             .or(c.part(victory_shader::FourCC::ACCC))?;
         let programs = victory_shader::native_programs(part.data).ok()?;
-        let prog = programs
-            .into_iter()
-            .find(|p| p.stage == victory_shader::HwStage::Cs && p.used.is_empty())?;
-        let wg = match &prog.io {
-            victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
-                cs.threads
+        let prog = programs.into_iter().find(|p| {
+            p.stage == victory_shader::HwStage::Cs
+                && p.used.iter().all(|u| {
+                    matches!(
+                        u.root,
+                        victory_shader::native::RootType::Constants
+                            | victory_shader::native::RootType::Other(_)
+                    )
+                })
+        })?;
+        if victory_shader::spirv::ir_bridge::has_global_mem_ops(&prog.code) {
+            return None;
+        }
+        let (wg, system_sgprs, thread_id_vgprs) = match &prog.io {
+            victory_shader::native::StageIo::Cs(cs) => {
+                let wg = if cs.threads.iter().all(|&n| n > 0) {
+                    cs.threads
+                } else {
+                    [64, 1, 1]
+                };
+                let mut next = (cs.rsrc2 >> 1 & 0x1F) as u8;
+                let mut take = |bit: u32| {
+                    (cs.rsrc2 >> bit & 1 != 0).then(|| {
+                        next += 1;
+                        next - 1
+                    })
+                };
+                let sys = ([take(7), take(8), take(9)], take(10));
+                let tids = ((cs.rsrc2 >> 11 & 3) as u8 + 1).clamp(1, 3);
+                (wg, sys, tids)
             }
-            _ => [64, 1, 1],
+            _ => ([64, 1, 1], ([None; 3], None), 1),
         };
-        let spv = victory_shader::spirv::try_compile_direct_spirv_compute(
-            &prog.code,
-            wg,
-            crate::um::card_tests_nodes(),
-        )?;
+        let spilled = victory_shader::spill::is_spilled(&prog)
+            && !prog
+                .layout
+                .iter()
+                .any(|p| p.sgprs > 0 && u32::from(p.user_data) < 16);
+        let user_first = if spilled { 16u32 } else { 0u32 };
+        let mut sgpr_user_data = Vec::new();
+        for rp in &prog.layout {
+            if matches!(
+                rp.root,
+                victory_shader::native::RootType::Constants
+                    | victory_shader::native::RootType::Table
+            ) {
+                for d in 0..rp.sgprs {
+                    let ud = u32::from(rp.user_data) + d;
+                    if ud >= user_first && let Ok(sgpr) = u8::try_from(rp.base_register + d) {
+                        sgpr_user_data.push((sgpr, ud - user_first));
+                    }
+                }
+            }
+        }
+        let user_data_dwords = translated.map_or_else(
+            || {
+                sgpr_user_data
+                    .iter()
+                    .map(|&(_, u)| u + 1)
+                    .max()
+                    .unwrap_or(0)
+                    .next_multiple_of(4)
+            },
+            |t| t.host.user_data_dwords(),
+        );
+        let abi = victory_shader::spirv::Vkd3dComputeAbi {
+            workgroup_size: wg,
+            raw_va_count,
+            user_data_dwords,
+            sgpr_user_data,
+            system_sgprs,
+            thread_id_vgprs,
+        };
+        let spv = victory_shader::spirv::try_compile_direct_spirv_compute_vkd3d(&prog.code, &abi)?;
         tracing::info!(
             hash = %self.hash,
             spirv_bytes = spv.len(),
             workgroup = ?wg,
+            raw_va_count,
+            user_data_dwords,
             "compiled direct RDNA2 -> SPIR-V 1.6 compute module for vkd3d passthrough"
         );
         Some(spv)
@@ -259,6 +340,25 @@ pub(crate) fn direct_spirv_enabled() -> bool {
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
     })
+}
+
+#[cfg(windows)]
+fn direct_spirv_hash_allowed(hash: &str) -> bool {
+    static FILTER: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    let list = FILTER.get_or_init(|| {
+        let raw = std::env::var("VICTORY_DIRECT_SPIRV_HASHES").ok()?;
+        let items: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        (!items.is_empty()).then_some(items)
+    });
+    match list {
+        None => true,
+        Some(items) => items.iter().any(|h| h == hash),
+    }
 }
 
 #[cfg(windows)]

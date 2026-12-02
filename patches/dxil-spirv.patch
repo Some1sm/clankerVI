@@ -1,8 +1,34 @@
+diff --git a/dxil_converter.cpp b/dxil_converter.cpp
+index 9ef03a6..3865da9 100644
+--- a/dxil_converter.cpp
++++ b/dxil_converter.cpp
+@@ -9342,7 +9342,8 @@ ConvertedFunction Converter::Impl::convert_entry_point()
+ 		execution_mode_meta.memory_model = spv::MemoryModelGLSL450;
+ 	}
+ 
+-	spirv_module.emit_entry_point(get_execution_model(module, entry_point_meta), "main", need_bda,
++	spirv_module.emit_entry_point(get_execution_model(module, entry_point_meta), "main",
++	                              need_bda || shader_analysis.need_bda,
+ 	                              execution_mode_meta.memory_model);
+ 
+ 	if (!emit_execution_modes())
+diff --git a/opcodes/converter_impl.hpp b/opcodes/converter_impl.hpp
+index 690e765..46cfa86 100644
+--- a/opcodes/converter_impl.hpp
++++ b/opcodes/converter_impl.hpp
+@@ -1050,6 +1050,7 @@ struct Converter::Impl
+ 		bool has_group_shared_access = false;
+ 		bool needs_auto_group_shared_barriers = false;
+ 		bool require_wmma = false;
++		bool need_bda = false;
+ 
+ 		struct
+ 		{
 diff --git a/opcodes/opcodes_dxil_builtins.cpp b/opcodes/opcodes_dxil_builtins.cpp
-index 94f5d3f..a77e681 100644
+index 94f5d3f..739fe39 100644
 --- a/opcodes/opcodes_dxil_builtins.cpp
 +++ b/opcodes/opcodes_dxil_builtins.cpp
-@@ -459,6 +459,60 @@ struct DXILDispatcher
+@@ -459,6 +459,190 @@ struct DXILDispatcher
  // Sets up LUT once.
  static DXILDispatcher global_dispatcher;
  
@@ -60,10 +86,140 @@ index 94f5d3f..a77e681 100644
 +	return true;
 +}
 +
++static bool emit_radv_bda_load_u32x4(Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	if (instruction->getNumOperands() < 4)
++		return false;
++
++	uint32_t mask = 0;
++	if (!get_constant_operand(instruction, 3, &mask))
++		return false;
++
++	auto &builder = impl.builder();
++	spv::Id u32_ty = builder.makeUintType(32);
++
++	spv::Id addr_ids[2] = {
++		impl.get_id_for_value(instruction->getOperand(1)),
++		impl.get_id_for_value(instruction->getOperand(2)),
++	};
++	spv::Id base_vec = impl.build_vector(u32_ty, addr_ids, 2);
++
++	Converter::Impl::PhysicalPointerMeta ptr_meta = {};
++	ptr_meta.stride = 4;
++	ptr_meta.nonwritable = true;
++	spv::Id ptr_type_id = impl.get_physical_pointer_block_type(u32_ty, ptr_meta);
++	spv::Id elem_ptr_ty = builder.makePointer(spv::StorageClassPhysicalStorageBuffer, u32_ty);
++
++	auto *bitcast_op = impl.allocate(spv::OpBitcast, ptr_type_id);
++	bitcast_op->add_id(base_vec);
++	impl.add(bitcast_op);
++
++	ReferenceVkMemoryModel vkmm = {};
++	if (impl.execution_mode_meta.memory_model == spv::MemoryModelVulkan)
++	{
++		vkmm.non_private = true;
++		vkmm.auto_visibility = false;
++		vkmm.scope = spv::ScopeDevice;
++	}
++
++	spv::Id zero_id = builder.makeUintConstant(0);
++	spv::Id loaded[4];
++	for (unsigned i = 0; i < 4; i++)
++	{
++		if (mask & (1u << i))
++		{
++			auto *chain_op = impl.allocate(spv::OpInBoundsAccessChain, elem_ptr_ty);
++			chain_op->add_id(bitcast_op->id);
++			chain_op->add_id(zero_id);
++			chain_op->add_id(builder.makeUintConstant(i));
++			impl.add(chain_op);
++
++			auto *load_op = impl.allocate(spv::OpLoad, u32_ty);
++			load_op->add_id(chain_op->id);
++			load_op->add_literal(spv::MemoryAccessAlignedMask);
++			load_op->add_literal(4);
++			add_vkmm_access_qualifiers(impl, load_op, vkmm);
++			impl.add(load_op);
++			loaded[i] = load_op->id;
++		}
++		else
++		{
++			loaded[i] = zero_id;
++		}
++	}
++
++	spv::Id vec = impl.build_vector(u32_ty, loaded, 4);
++	impl.rewrite_value(instruction, vec);
++	auto &meta = impl.llvm_composite_meta[instruction];
++	meta.access_mask = 0xf;
++	meta.components = 4;
++	meta.forced_composite = true;
++	return true;
++}
++
++static bool emit_radv_bda_store_u32x4(Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	if (instruction->getNumOperands() < 8)
++		return false;
++
++	uint32_t mask = 0;
++	if (!get_constant_operand(instruction, 7, &mask))
++		return false;
++
++	auto &builder = impl.builder();
++	spv::Id u32_ty = builder.makeUintType(32);
++
++	spv::Id addr_ids[2] = {
++		impl.get_id_for_value(instruction->getOperand(1)),
++		impl.get_id_for_value(instruction->getOperand(2)),
++	};
++	spv::Id base_vec = impl.build_vector(u32_ty, addr_ids, 2);
++
++	Converter::Impl::PhysicalPointerMeta ptr_meta = {};
++	ptr_meta.stride = 4;
++	ptr_meta.nonreadable = true;
++	spv::Id ptr_type_id = impl.get_physical_pointer_block_type(u32_ty, ptr_meta);
++	spv::Id elem_ptr_ty = builder.makePointer(spv::StorageClassPhysicalStorageBuffer, u32_ty);
++
++	auto *bitcast_op = impl.allocate(spv::OpBitcast, ptr_type_id);
++	bitcast_op->add_id(base_vec);
++	impl.add(bitcast_op);
++
++	ReferenceVkMemoryModel vkmm = {};
++	if (impl.execution_mode_meta.memory_model == spv::MemoryModelVulkan)
++	{
++		vkmm.non_private = true;
++		vkmm.auto_visibility = false;
++		vkmm.scope = spv::ScopeDevice;
++	}
++
++	spv::Id zero_id = builder.makeUintConstant(0);
++	for (unsigned i = 0; i < 4; i++)
++	{
++		if (mask & (1u << i))
++		{
++			auto *chain_op = impl.allocate(spv::OpInBoundsAccessChain, elem_ptr_ty);
++			chain_op->add_id(bitcast_op->id);
++			chain_op->add_id(zero_id);
++			chain_op->add_id(builder.makeUintConstant(i));
++			impl.add(chain_op);
++
++			auto *store_op = impl.allocate(spv::OpStore);
++			store_op->add_id(chain_op->id);
++			store_op->add_id(impl.get_id_for_value(instruction->getOperand(3 + i)));
++			store_op->add_literal(spv::MemoryAccessAlignedMask);
++			store_op->add_literal(4);
++			add_vkmm_access_qualifiers(impl, store_op, vkmm);
++			impl.add(store_op);
++		}
++	}
++	return true;
++}
++
  bool emit_dxil_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
  {
  	// The opcode is encoded as a constant integer.
-@@ -466,6 +520,16 @@ bool emit_dxil_instruction(Converter::Impl &impl, const llvm::CallInst *instruct
+@@ -466,6 +650,36 @@ bool emit_dxil_instruction(Converter::Impl &impl, const llvm::CallInst *instruct
  	if (!get_constant_operand(instruction, 0, &opcode))
  		return false;
  
@@ -77,16 +233,66 @@ index 94f5d3f..a77e681 100644
 +		return true;
 +	}
 +
++	if (opcode == 0x7002u)
++	{
++		if (!emit_radv_bda_load_u32x4(impl, instruction))
++		{
++			LOGE("Failed custom RADV BDA load DXIL opcode 0x%x.\n", opcode);
++			return false;
++		}
++		return true;
++	}
++
++	if (opcode == 0x7003u)
++	{
++		if (!emit_radv_bda_store_u32x4(impl, instruction))
++		{
++			LOGE("Failed custom RADV BDA store DXIL opcode 0x%x.\n", opcode);
++			return false;
++		}
++		return true;
++	}
++
  	if (opcode >= unsigned(DXIL::Op::Count))
  	{
  		LOGE("DXIL opcode %u is out of range.\n", opcode);
-@@ -492,6 +556,9 @@ bool dxil_instruction_has_side_effects(const llvm::CallInst *instruction)
+@@ -492,6 +706,9 @@ bool dxil_instruction_has_side_effects(const llvm::CallInst *instruction)
  	if (!get_constant_operand(instruction, 0, &opcode))
  		return false;
  
-+	if (opcode == 0x7001u)
++	if (opcode == 0x7001u || opcode == 0x7002u)
 +		return false;
 +
  	if (instruction->getType()->getTypeID() == llvm::Type::TypeID::VoidTyID)
  		return true;
  
+@@ -1075,6 +1292,14 @@ bool analyze_dxil_instruction_secondary_pass(Converter::Impl &impl, const llvm::
+ 	if (!get_constant_operand(instruction, 0, &opcode))
+ 		return false;
+ 
++	if (opcode == 0x7002u || opcode == 0x7003u)
++	{
++		impl.shader_analysis.need_bda = true;
++		if (opcode == 0x7003u)
++			impl.shader_analysis.has_side_effects = true;
++		return true;
++	}
++
+ 	auto op = static_cast<DXIL::Op>(opcode);
+ 
+ 	switch (op)
+@@ -1176,6 +1401,14 @@ bool analyze_dxil_instruction_primary_pass(Converter::Impl &impl, const llvm::Ca
+ 		}
+ 	}
+ 
++	if (opcode == 0x7002u || opcode == 0x7003u)
++	{
++		impl.shader_analysis.need_bda = true;
++		if (opcode == 0x7003u)
++			impl.shader_analysis.has_side_effects = true;
++		return true;
++	}
++
+ 	auto op = static_cast<DXIL::Op>(opcode);
+ 
+ 	switch (op)

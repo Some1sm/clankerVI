@@ -1996,12 +1996,13 @@ pub fn host_settings() -> [u32; 4] {
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
-        host_rdna() | (u32::from(host_bvh64()) << 31),
+        host_rdna() | (u32::from(host_direct_bda()) << 30) | (u32::from(host_bvh64()) << 31),
     ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_BVH64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_DIRECT_BDA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
@@ -2015,12 +2016,32 @@ pub fn set_host_bvh64(on: bool) {
     HOST_BVH64.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Tells the translator that unified-memory `global_load`/`global_store` may use
+/// direct GPU virtual addresses (`OP_BDA_LOAD_U32X4`/`OP_BDA_STORE_U32X4`) via `USER_MEMORY_CARD`.
+pub fn set_host_direct_bda(on: bool) {
+    HOST_DIRECT_BDA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where `vkback`'s raw twins of the views start (`set_vkback_host`; `vkback` `RAW_TWIN`).
+pub const VKBACK_RAW_VIEWS: u32 = 1 << 21;
+
+/// Configures `victory-shader` host settings for the native Vulkan (`vkback`) backend:
+/// waves up to 64 lanes, RDNA float semantics, and raw view twin slots at `VKBACK_RAW_VIEWS`.
+pub fn set_vkback_host() {
+    set_host_max_wave(64);
+    set_host_rdna(true);
+    super::shader::set_raw_views(VKBACK_RAW_VIEWS);
+    super::shader::set_view_heap_limit(VKBACK_RAW_VIEWS - 1);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`host_bvh64`], for its thread only.
     pub(super) static TEST_BVH64: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`host_direct_bda`], for its thread only.
+    pub(super) static TEST_DIRECT_BDA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the translator lowers ray-tracing node tests to `OP_BVH64_INTERSECT_RAY`.
@@ -2030,6 +2051,15 @@ pub fn host_bvh64() -> bool {
         return on;
     }
     HOST_BVH64.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the translator lowers `global_load`/`global_store` to direct BDA when inside `USER_MEMORY_CARD`.
+pub fn host_direct_bda() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIRECT_BDA.get() {
+        return on;
+    }
+    HOST_DIRECT_BDA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The bits of [`super::rdna`] that count on this host.
@@ -4740,11 +4770,10 @@ impl<'a> Lower<'a> {
     /// another block.
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{
-            MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY,
-            USER_MEMORY_BASE,
-        };
+    /// Reads the `SLOT_MEMORY` directory entry for title address `(lo, hi)`, returning
+    /// `(clamped_page, raw_number, start_offset)`.
+    fn memory_dir_entry(&mut self, lo: V, hi: V) -> (V, V, V) {
+        use super::shader::{MEMORY_PAGES, SLOT_MEMORY};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -4774,7 +4803,33 @@ impl<'a> Lower<'a> {
         );
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
-        let mask = k(self, !MEMORY_READ_ONLY);
+        (page, number, start)
+    }
+
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        let (page, number, start) = self.memory_dir_entry(lo, hi);
+        self.memory_from_entry(lo, hi, page, number, start, guard, store)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn memory_from_entry(
+        &mut self,
+        lo: V,
+        hi: V,
+        page: V,
+        number: V,
+        start: V,
+        guard: Option<V>,
+        store: bool,
+    ) -> (V, V) {
+        use super::shader::{
+            MEMORY_FAULTS, MEMORY_IN_PLACE, MEMORY_READ_ONLY, SLOT_FAULTS, USER_MEMORY_BASE,
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (iu, align) = (self.s.m.undef(i32t), k(self, 4));
+        let mask = k(self, !(MEMORY_READ_ONLY | MEMORY_IN_PLACE));
         let copy = self.s.m.bin(c, Bin::And, number, mask);
         // A page without a copy: its number, at a place by the number. In a
         // branch: the notes lie in the PC's memory, and a store there with
@@ -4908,6 +4963,64 @@ impl<'a> Lower<'a> {
         Some((h, byte))
     }
 
+    /// Translates a 64-bit title virtual address `(lo, hi)` into a `(in_card, va_lo, va_hi)`
+    /// `PhysicalStorageBuffer64` GPU virtual address using `USER_MEMORY_CARD` (`0x108`), ensuring
+    /// `n` consecutive 32-bit words stay strictly within `[start_node << 6, (start_node + count_nodes) << 6)`.
+    fn bda_address(&mut self, lo: V, hi: V, n: u8) -> (V, V, V) {
+        use super::shader::USER_MEMORY_CARD;
+        let card_lo = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 0);
+        let card_hi = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 1);
+        let start_node = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 2);
+        let count_nodes = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 3);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let i64t = self.s.m.int(64);
+        let k0 = self.s.m.i32(0);
+        let k3 = self.s.m.i32(3);
+        let kff = self.s.m.i32(0xff);
+        let k6_64 = self.s.m.int_const(i64t, 6);
+        let k8_64 = self.s.m.int_const(i64t, 8);
+        let k32_64 = self.s.m.int_const(i64t, 32);
+        let k40_64 = self.s.m.int_const(i64t, 40);
+        let tail_64 = self.s.m.int_const(i64t, i64::from(n.saturating_sub(1)) * 4);
+
+        let addr64 = self.join64(lo, hi);
+        let start_node_64 = self.s.m.cast(c, Cast::ZExt, start_node, i64t);
+        let start64 = self.s.m.bin(c, Bin::Shl, start_node_64, k6_64);
+        let count_nodes_64 = self.s.m.cast(c, Cast::ZExt, count_nodes, i64t);
+        let len64 = self.s.m.bin(c, Bin::Shl, count_nodes_64, k6_64);
+        let rel = self.s.m.bin(c, Bin::Sub, addr64, start64);
+        let max_rel = self.s.m.bin(c, Bin::Sub, len64, tail_64);
+        let has_card = self.s.m.cmp(c, pred::NE, count_nodes, k0);
+        let ge_start = self.s.m.cmp(c, pred::IUGE, addr64, start64);
+        let lt_len = self.s.m.cmp(c, pred::IULT, rel, max_rel);
+        let align_bits = self.s.m.bin(c, Bin::And, lo, k3);
+        let aligned = self.s.m.cmp(c, pred::EQ, align_bits, k0);
+
+        let in_card = self.s.m.bin(c, Bin::And, has_card, ge_start);
+        let in_card = self.s.m.bin(c, Bin::And, in_card, lt_len);
+        let mut in_card = self.s.m.bin(c, Bin::And, in_card, aligned);
+        if n > 1 {
+            let k64k_mask = self.s.m.i32(0xFFFF);
+            let within_page = self.s.m.bin(c, Bin::And, lo, k64k_mask);
+            let page_limit = self.s.m.i32(0x1_0000 - u32::from(n) * 4);
+            let same_page = self.s.m.cmp(c, pred::IULE, within_page, page_limit);
+            in_card = self.s.m.bin(c, Bin::And, in_card, same_page);
+        }
+
+        let card_lo_64 = self.s.m.cast(c, Cast::ZExt, card_lo, i64t);
+        let card_lo_part = self.s.m.bin(c, Bin::Shl, card_lo_64, k8_64);
+        let card_hi_byte = self.s.m.bin(c, Bin::And, card_hi, kff);
+        let card_hi_64 = self.s.m.cast(c, Cast::ZExt, card_hi_byte, i64t);
+        let card_hi_part = self.s.m.bin(c, Bin::Shl, card_hi_64, k40_64);
+        let card_base = self.s.m.bin(c, Bin::Or, card_lo_part, card_hi_part);
+        let gpu_va = self.s.m.bin(c, Bin::Add, card_base, rel);
+        let va_lo = self.s.m.cast(c, Cast::Trunc, gpu_va, i32t);
+        let gpu_va_hi = self.s.m.bin(c, Bin::LShr, gpu_va, k32_64);
+        let va_hi = self.s.m.cast(c, Cast::Trunc, gpu_va_hi, i32t);
+        (in_card, va_lo, va_hi)
+    }
+
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
     /// memory by address (`resource::MEMORY`): the address is the VGPR
     /// pair, each lane its own.
@@ -4968,11 +5081,83 @@ impl<'a> Lower<'a> {
             "dwordx4" => Ok(4),
             _ => Err(name),
         };
+        let bda_active =
+            host_direct_bda() && !self.ray_probe && !self.loop_probe && self.fault_tag.is_none();
         if let Some(rest) = name.strip_prefix("global_load_") {
             let n = count(rest)?;
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if bda_active {
+                let outer = self.begin_guarded(guard);
+                let (page, number, start) = self.memory_dir_entry(lo, hi);
+                let c = self.cur;
+                let ip_flag = self.s.m.i32(super::shader::MEMORY_IN_PLACE);
+                let zero_ip = self.s.m.i32(0);
+                let ip_bits = self.s.m.bin(c, Bin::And, number, ip_flag);
+                let page_direct = self.s.m.cmp(c, pred::NE, ip_bits, zero_ip);
+                let (in_card, va_lo, va_hi) = self.bda_address(lo, hi, n);
+                let head = self.cur;
+                let fast_cond = self.s.m.bin(head, Bin::And, page_direct, in_card);
+                let (fast_b, slow_b, join_b) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s
+                    .m
+                    .terminate(head, Term::CondBr(fast_cond, fast_b, slow_b));
+
+                self.cur = fast_b;
+                let mask_val = self.s.m.i8((1u8 << n) - 1);
+                let bda_ret = self.s.op(
+                    fast_b,
+                    "radvBdaLoadU32x4",
+                    Attr::ReadOnly,
+                    self.s.t.cbuf_ret,
+                    super::OP_BDA_LOAD_U32X4,
+                    &[va_lo, va_hi, mask_val],
+                );
+                let fast_vals: Vec<V> = (0..n)
+                    .map(|k| self.s.m.extract(fast_b, bda_ret, u32::from(k)))
+                    .collect();
+                self.s.m.terminate(fast_b, Term::Br(join_b));
+
+                self.cur = slow_b;
+                let (h, byte) = self.memory_from_entry(lo, hi, page, number, start, None, false);
+                let slow_c = self.cur;
+                let slow_ret = self.s.op(
+                    slow_c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[h, byte, iu, mask_val, align],
+                );
+                let slow_vals: Vec<V> = (0..n)
+                    .map(|k| {
+                        let x = self.s.m.extract(slow_c, slow_ret, u32::from(k));
+                        self.as_int(x)
+                    })
+                    .collect();
+                self.s.m.terminate(slow_c, Term::Br(join_b));
+
+                self.cur = join_b;
+                let pairs: Vec<(V, V)> = (0..usize::from(n))
+                    .map(|k| {
+                        let phi = self.s.m.phi(join_b, i32t);
+                        self.s
+                            .m
+                            .set_phi(phi, vec![(fast_vals[k], fast_b), (slow_vals[k], slow_c)]);
+                        (phi, iu)
+                    })
+                    .collect();
+                let final_vals = self.end_guarded(outer, &pairs);
+                for (k, v) in final_vals.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), v, guard);
+                }
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -4995,6 +5180,66 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
+            if bda_active && !crate::spill::is_spilled(self.x.native) {
+                let outer = self.begin_guarded(guard);
+                let (page, number, start) = self.memory_dir_entry(lo, hi);
+                let c = self.cur;
+                let dir_flags = self
+                    .s
+                    .m
+                    .i32(super::shader::MEMORY_IN_PLACE | super::shader::MEMORY_READ_ONLY);
+                let ip_flag = self.s.m.i32(super::shader::MEMORY_IN_PLACE);
+                let masked = self.s.m.bin(c, Bin::And, number, dir_flags);
+                let page_direct = self.s.m.cmp(c, pred::EQ, masked, ip_flag);
+                let (in_card, va_lo, va_hi) = self.bda_address(lo, hi, n);
+                let head = self.cur;
+                let fast_cond = self.s.m.bin(head, Bin::And, page_direct, in_card);
+                let (fast_b, slow_b, join_b) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s
+                    .m
+                    .terminate(head, Term::CondBr(fast_cond, fast_b, slow_b));
+
+                self.cur = fast_b;
+                let mask_val = self.s.m.i8((1u8 << n) - 1);
+                let mut bda_args = vec![va_lo, va_hi];
+                bda_args.extend(&vals);
+                bda_args.resize(2 + 4, iu);
+                bda_args.push(mask_val);
+                self.s.op(
+                    fast_b,
+                    "radvBdaStoreU32x4",
+                    Attr::NoUnwind,
+                    void,
+                    super::OP_BDA_STORE_U32X4,
+                    &bda_args,
+                );
+                self.s.m.terminate(fast_b, Term::Br(join_b));
+
+                self.cur = slow_b;
+                let (h, byte) = self.memory_from_entry(lo, hi, page, number, start, None, true);
+                let mut args = vec![h, byte, iu];
+                args.extend(&vals);
+                args.resize(3 + 4, iu);
+                args.push(mask_val);
+                args.push(align);
+                self.s.op(
+                    self.cur,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &args,
+                );
+                self.s.m.terminate(self.cur, Term::Br(join_b));
+
+                self.cur = join_b;
+                self.end_guarded(outer, &[]);
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, true);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);

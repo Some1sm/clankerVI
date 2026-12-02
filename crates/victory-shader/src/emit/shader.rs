@@ -71,6 +71,24 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
 /// (a title buffer the structure builder has not been given to write).
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
+/// In a directory entry's first dword: the page is backed directly by unified
+/// memory on the card (`um::lazy::want` revealed), safe for direct BDA access.
+pub const MEMORY_IN_PLACE: u32 = 1 << 30;
+/// Flat-window address constants (`VKtory` `vkback` / `umem` title window):
+/// Title addresses the GPU reaches lie below `1 << TITLE_ADDRESS_BITS`.
+pub const TITLE_ADDRESS_BITS: u32 = 37;
+/// Title bytes per flat view slice (2 GiB: fits a 32-bit byte offset).
+pub const FLAT_SLICE_BITS: u32 = 31;
+/// Flat views over the title window (the null view follows them).
+pub const FLAT_VIEWS: u32 = 1 << (TITLE_ADDRESS_BITS - FLAT_SLICE_BITS);
+/// Slot (after `base`) of the past-the-window fault counter.
+pub const FLAT_PAST: u32 = FLAT_VIEWS + 1;
+/// Byte offset where the per-shader past-the-window table begins.
+pub const FLAT_PAST_TABLE: u32 = 64;
+/// Entries in the per-shader past-the-window table (16 bytes each).
+pub const FLAT_PAST_ENTRIES: u32 = 1024;
+/// Byte length of each flat view (one slice plus 64 KiB overlap).
+pub const FLAT_VIEW_BYTES: u64 = (1 << FLAT_SLICE_BITS) + (1 << 16);
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
 /// `RootType::Other` code of a user-data dword the host computes: the view

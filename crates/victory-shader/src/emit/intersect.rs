@@ -855,7 +855,78 @@ mod hw_tests {
         assert_eq!(off & (1 << 31), 0);
         assert_eq!(on & (1 << 31), 1 << 31);
         assert_eq!(crate::emit::OP_BVH64_INTERSECT_RAY, 0x7001);
+        assert_eq!(crate::emit::OP_BDA_LOAD_U32X4, 0x7002);
+        assert_eq!(crate::emit::OP_BDA_STORE_U32X4, 0x7003);
         assert_eq!(crate::emit::USER_MEMORY_CARD, 0x108);
+    }
+
+    #[test]
+    fn host_direct_bda_toggles_host_settings_bit_and_lowers_global_load_store() {
+        let prev = crate::emit::lower::TEST_DIRECT_BDA.replace(Some(false));
+        let off = crate::emit::host_settings()[3];
+        crate::emit::lower::TEST_DIRECT_BDA.set(Some(true));
+        let on = crate::emit::host_settings()[3];
+        assert_eq!(off & (1 << 30), 0);
+        assert_eq!(on & (1 << 30), 1 << 30);
+
+        let build_sample = |bda: bool| {
+            crate::emit::lower::TEST_DIRECT_BDA.set(Some(bda));
+            let words = crate::spirv::sample_fma_gfx10_words();
+            let native = crate::native::NativeProgram {
+                stage: crate::native::HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![
+                    crate::native::RootParam {
+                        root: crate::native::RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 2,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    crate::native::RootParam {
+                        root: crate::native::RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 2,
+                        base_register: 2,
+                        user_data: 2,
+                        slot: 1,
+                    },
+                ],
+                used: vec![],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 2,
+                    threads: [64, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, false, native.vgprs).unwrap();
+            let bytes = crate::dxbc::build(&[]);
+            crate::emit::emit(
+                &crate::dxbc::Container::parse(&bytes).unwrap(),
+                &native,
+                &p,
+                &crate::structure::structure(&p).unwrap(),
+                &crate::io::raise(&p, &native).unwrap(),
+                &crate::resource::track(&p, &native.layout, native.stage, None).unwrap(),
+            )
+            .expect("global_load/global_store sample should emit DXIL")
+        };
+
+        let without_bda = build_sample(false);
+        let with_bda = build_sample(true);
+        crate::emit::lower::TEST_DIRECT_BDA.set(prev);
+
+        assert!(!without_bda.user_data.iter().any(|u| {
+            u.root == crate::native::RootType::Other(crate::emit::USER_MEMORY_CARD)
+        }));
+        assert!(with_bda.user_data.iter().any(|u| {
+            u.root == crate::native::RootType::Other(crate::emit::USER_MEMORY_CARD)
+        }));
+        assert_ne!(without_bda.dxil, with_bda.dxil);
+        let parsed = crate::dxbc::Container::parse(&with_bda.dxil).expect("valid DXBC container");
+        assert!(parsed.part(crate::dxbc::FourCC::DXIL).is_some());
     }
 
     #[cfg(windows)]

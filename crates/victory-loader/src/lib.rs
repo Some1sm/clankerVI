@@ -21,6 +21,7 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+pub mod clzero;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
@@ -45,6 +46,9 @@ mod tls;
 #[cfg(windows)]
 mod windows;
 
+pub use clzero::host_supports_clzero;
+#[cfg(windows)]
+pub use clzero::{translate_clear_loops, translate_clear_loops_in_image};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 #[cfg(windows)]

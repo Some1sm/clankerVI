@@ -112,6 +112,17 @@ pub fn run(
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
+    #[cfg(windows)]
+    if match std::env::var("VICTORY_TRANSLATE_CLZERO").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !victory_loader::host_supports_clzero(),
+    } {
+        println!(
+            "clzero loops   {} translated",
+            victory_loader::translate_clear_loops_in_image(image.base(), image.info())
+        );
+    }
     victory_loader::keyboard_events::start(image.base());
     println!(
         "mapped at      {:#x} (preferred {:#x})",

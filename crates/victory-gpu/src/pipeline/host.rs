@@ -513,6 +513,11 @@ impl Stage {
     }
 }
 
+pub(crate) static DIRECT_SPIRV_STATS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -617,6 +622,7 @@ impl HostPipeline {
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        let mut raw_va_count: u32 = 0;
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
@@ -713,6 +719,7 @@ impl HostPipeline {
                         });
                         continue;
                     }
+                    raw_va_count += 1;
                     out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
@@ -782,7 +789,9 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
-            let direct_spv = stages.first().and_then(|(s, _)| s.direct_spirv_compute());
+            let direct_spv = stages
+                .first()
+                .and_then(|(s, _)| s.direct_spirv_compute(raw_va_count, s.translated()));
             let mut direct_pso = None;
             if let Some(spv_bytes) = direct_spv.as_ref() {
                 let spv_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -796,10 +805,12 @@ impl HostPipeline {
                 };
                 match unsafe { host.device.CreateComputePipelineState(&spv_desc) } {
                     Ok(pso) => {
+                        DIRECT_SPIRV_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tracing::info!(?shaders, spirv_bytes = spv_bytes.len(), "host compute pipeline via direct SPIR-V passthrough");
                         direct_pso = Some(pso);
                     }
                     Err(e) => {
+                        DIRECT_SPIRV_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tracing::warn!(error = %e, ?shaders, "direct SPIR-V compute passthrough refused by vkd3d; falling back to DXIL");
                     }
                 }

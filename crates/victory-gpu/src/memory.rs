@@ -75,7 +75,7 @@ pub(crate) mod loop_probe;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod ray_probe;
 
-use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use victory_shader::emit::{MEMORY_FAULTS, MEMORY_IN_PLACE, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
@@ -386,7 +386,8 @@ impl Memory {
             return None;
         }
         // SAFETY: an entry of the directory.
-        ((unsafe { self.entry(page).read() } & !MEMORY_READ_ONLY) as usize).checked_sub(1)
+        ((unsafe { self.entry(page).read() } & !(MEMORY_READ_ONLY | MEMORY_IN_PLACE)) as usize)
+            .checked_sub(1)
     }
 
     /// Whether `page` can be given a place: in the directory, not turned down
@@ -485,8 +486,12 @@ impl Memory {
         for other in first..first + CELL {
             let empty = unsafe { self.entry(other).read() } == 0;
             if empty && (other == page || self.direct(other)) {
-                fill(self.entry(other), n, within(other));
                 crate::um::lazy::want((other * PAGE) as usize, PAGE as usize);
+                fill(
+                    self.entry(other),
+                    n | MEMORY_IN_PLACE as usize,
+                    within(other),
+                );
                 self.placed += 1;
             }
         }
@@ -498,7 +503,7 @@ impl Memory {
     /// a stretch of it has no mirror yet.
     fn put_whole(&mut self, at: u64, len: u64) -> bool {
         let end = (at + len).div_ceil(PAGE).min(u64::from(MEMORY_PAGES) - 1);
-        let mut placed = 0;
+        let mut pages = Vec::new();
         for page in at / PAGE..end {
             if unsafe { self.entry(page).read() } != 0 || !self.direct(page) {
                 continue;
@@ -506,11 +511,18 @@ impl Memory {
             let Some(n) = self.stretch((page * PAGE / STRETCH) as usize) else {
                 return false;
             };
-            fill(self.entry(page), n, within(page));
-            placed += 1;
+            pages.push((page, n));
         }
-        if placed != 0 {
+        if !pages.is_empty() {
+            let placed = pages.len() as u64;
             crate::um::lazy::want(at as usize, len as usize);
+            for (page, n) in &pages {
+                fill(
+                    self.entry(*page),
+                    *n | MEMORY_IN_PLACE as usize,
+                    within(*page),
+                );
+            }
             self.placed += placed;
             PLACED.store(true, std::sync::atomic::Ordering::Release);
             tracing::info!(

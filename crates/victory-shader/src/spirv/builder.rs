@@ -136,6 +136,7 @@ pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
 pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 pub const STORAGE_INPUT: u32 = 1;
+pub const STORAGE_UNIFORM: u32 = 2;
 pub const STORAGE_OUTPUT: u32 = 3;
 pub const STORAGE_WORKGROUP: u32 = 4;
 pub const STORAGE_FUNCTION: u32 = 7;
@@ -156,6 +157,7 @@ pub const IMAGE_OPERANDS_LOD_MASK: u32 = 0x2;
 
 pub const BUILTIN_POSITION: u32 = 0;
 pub const BUILTIN_FRAG_COORD: u32 = 15;
+pub const BUILTIN_WORKGROUP_ID: u32 = 26;
 pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 pub const BUILTIN_VERTEX_INDEX: u32 = 42;
