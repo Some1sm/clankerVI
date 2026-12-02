@@ -1996,7 +1996,10 @@ pub fn host_settings() -> [u32; 4] {
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
-        host_rdna() | (u32::from(host_direct_bda()) << 30) | (u32::from(host_bvh64()) << 31),
+        host_rdna()
+            | (u32::from(super::early_depth()) << 29)
+            | (u32::from(host_direct_bda()) << 30)
+            | (u32::from(host_bvh64()) << 31),
     ]
 }
 
@@ -4839,11 +4842,11 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
+        let mask = k(self, (MEMORY_FAULTS / 2) - 1);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let noting = self.begin_guarded(Some(missing));
         let c = self.cur;
-        let place = self.s.m.bin(c, Bin::URem, page, places);
+        let place = self.s.m.bin(c, Bin::And, page, mask);
         let one = k(self, 1);
         let place = self.s.m.bin(c, Bin::Add, place, one);
         let k2 = k(self, 2);
@@ -5113,7 +5116,7 @@ impl<'a> Lower<'a> {
                 let bda_ret = self.s.op(
                     fast_b,
                     "radvBdaLoadU32x4",
-                    Attr::ReadOnly,
+                    Attr::NoUnwind,
                     self.s.t.cbuf_ret,
                     super::OP_BDA_LOAD_U32X4,
                     &[va_lo, va_hi, mask_val],

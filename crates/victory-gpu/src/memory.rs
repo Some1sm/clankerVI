@@ -486,12 +486,12 @@ impl Memory {
         for other in first..first + CELL {
             let empty = unsafe { self.entry(other).read() } == 0;
             if empty && (other == page || self.direct(other)) {
-                crate::um::lazy::want((other * PAGE) as usize, PAGE as usize);
-                fill(
-                    self.entry(other),
-                    n | MEMORY_IN_PLACE as usize,
-                    within(other),
-                );
+                let addr = other * PAGE;
+                crate::um::lazy::want(addr as usize, PAGE as usize);
+                let ready =
+                    crate::um::holds(addr as usize, PAGE as usize) && !crate::um::lazy::pending(addr as usize);
+                let flag = if ready { MEMORY_IN_PLACE as usize } else { 0 };
+                fill(self.entry(other), n | flag, within(other));
                 self.placed += 1;
             }
         }
@@ -517,11 +517,11 @@ impl Memory {
             let placed = pages.len() as u64;
             crate::um::lazy::want(at as usize, len as usize);
             for (page, n) in &pages {
-                fill(
-                    self.entry(*page),
-                    *n | MEMORY_IN_PLACE as usize,
-                    within(*page),
-                );
+                let addr = *page * PAGE;
+                let ready =
+                    crate::um::holds(addr as usize, PAGE as usize) && !crate::um::lazy::pending(addr as usize);
+                let flag = if ready { MEMORY_IN_PLACE as usize } else { 0 };
+                fill(self.entry(*page), *n | flag, within(*page));
             }
             self.placed += placed;
             PLACED.store(true, std::sync::atomic::Ordering::Release);

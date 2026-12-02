@@ -123,6 +123,7 @@ mod probe;
 mod records;
 #[cfg(windows)]
 pub mod um;
+pub mod unixgate;
 pub mod vk_backend;
 
 #[cfg(windows)]

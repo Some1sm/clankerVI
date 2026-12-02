@@ -231,6 +231,13 @@ pub fn init_if_requested() -> Option<&'static VulkanBackendState> {
                     device = %state.ctx.device_name,
                     "victory-vk Vulkan 1.4 backend initialized (hybrid D3D12 compatibility active)"
                 );
+                if let Some((pid, tid)) = vkback_unix_hello() {
+                    tracing::info!(
+                        pid,
+                        tid,
+                        "vkback-unix Wine unixlib handshake succeeded (VICTORY_UMEM_SO active)"
+                    );
+                }
                 if std::env::var("VICTORY_VK_PLAYBACK_PROBE")
                     .ok()
                     .is_some_and(|v| v.trim() == "1")
@@ -258,6 +265,101 @@ pub fn init_if_requested() -> Option<&'static VulkanBackendState> {
 
 pub fn get() -> Option<&'static VulkanBackendState> {
     VK_STATE.get().and_then(|s| s.as_ref())
+}
+
+/// Optional handshake with `libvkback_unix.so` (via Wine's `MemoryWineLoadUnixLibByName`)
+/// when `VICTORY_UMEM_SO` points to a built unixlib library. Safe no-op when unset.
+#[cfg(windows)]
+pub fn vkback_unix_hello() -> Option<(u64, u64)> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        max: u16,
+        buffer: *const u16,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Call {
+        a: [u64; 6],
+        o: [u64; 6],
+        ret: i64,
+    }
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQueryVirtualMemory(
+            process: *mut c_void,
+            at: *const c_void,
+            class: u32,
+            out: *mut c_void,
+            len: usize,
+            returned: *mut usize,
+        ) -> i32;
+    }
+    const MEMORY_WINE_LOAD_UNIX_LIB_BY_NAME: u32 = 1002;
+    const OP_HELLO: u32 = 0;
+
+    static HANDLE: OnceLock<Option<(crate::unixgate::Dispatcher, u64)>> = OnceLock::new();
+    let &(dispatch, funcs) = HANDLE
+        .get_or_init(|| {
+            let so = std::env::var_os("VICTORY_UMEM_SO")?;
+            let path = std::path::Path::new(&so);
+            if !path.exists() {
+                return None;
+            }
+            let wide: Vec<u16> = so
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let ulen = ((wide.len() - 1) * 2) as u16;
+            let us = UnicodeString {
+                length: ulen,
+                max: ulen + 2,
+                buffer: wide.as_ptr(),
+            };
+            let mut funcs = 0u64;
+            // SAFETY: Wine ntdll MemoryWineLoadUnixLibByName loads the unixlib and returns `__wine_unix_call_funcs`.
+            let st = unsafe {
+                NtQueryVirtualMemory(
+                    -1isize as *mut c_void,
+                    (&raw const us).cast(),
+                    MEMORY_WINE_LOAD_UNIX_LIB_BY_NAME,
+                    (&raw mut funcs).cast(),
+                    size_of::<u64>(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if st != 0 || funcs == 0 {
+                tracing::warn!(status = st, "VICTORY_UMEM_SO load via Wine unixlib failed");
+                return None;
+            }
+            let ntdll = unsafe {
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+                    c"ntdll.dll".as_ptr().cast(),
+                )
+            };
+            let proc = unsafe {
+                windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    ntdll,
+                    c"__wine_unix_call_dispatcher".as_ptr().cast(),
+                )
+            }?;
+            // SAFETY: Wine exports `__wine_unix_call_dispatcher` as an atomic dispatcher function pointer.
+            let dispatcher_slot = unsafe { (proc as *const crate::unixgate::Dispatcher).read() };
+            Some((dispatcher_slot, funcs))
+        })
+        .as_ref()?;
+    let mut call = Call::default();
+    // SAFETY: guarded by `unixgate::dispatch`; `OP_HELLO` writes pid/tid into `call.o[0..2]`.
+    let st = unsafe { crate::unixgate::dispatch(dispatch, funcs, OP_HELLO, (&raw mut call).cast()) };
+    (st == 0 && call.ret >= 0).then_some((call.o[0], call.o[1]))
+}
+
+#[cfg(not(windows))]
+pub fn vkback_unix_hello() -> Option<(u64, u64)> {
+    None
 }
 
 fn init_inner() -> Result<VulkanBackendState, victory_vk::VkError> {

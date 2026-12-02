@@ -140,6 +140,23 @@ pub use lower::{
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
+
+static EARLY_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Enables or disables `DEPTH_BEFORE_SHADER` early-Z emission across all eligible
+/// pixel shaders (`VICTORY_EARLY_DEPTH=0` disables the global override while keeping
+/// the cell-window prepass early-Z).
+pub fn set_early_depth(on: bool) {
+    EARLY_DEPTH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether global `DEPTH_BEFORE_SHADER` early-Z emission is active.
+pub fn early_depth() -> bool {
+    if !EARLY_DEPTH.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    !crate::envs::var("VICTORY_EARLY_DEPTH").is_ok_and(|v| v == "0")
+}
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS,
     MEMORY_FAULTS, MEMORY_IN_PLACE, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS,
@@ -963,20 +980,18 @@ fn emit_program(
         }
         _ => 0,
     };
-    // The cell-window prepass must test depth before the shader runs.
-    // With the late test, the pane is visible across the character's hair
-    // (VI-BR-PORT 34ceddaa and ed21d00d). Limit the change to that program.
     const CELL_WINDOW_PREPASS: &str =
         "d16aa6328e7f5025ea1252a86a511e4d8dc2a674a8c77aa0db7d8f4c66b51cb9";
     const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
     const DEPTH_OR_COVERAGE_EXPORT: u32 = 0b111 | 1 << 8;
-    let early_depth = matches!(
+    let eligible_early = matches!(
         &native.io,
         crate::native::StageIo::Ps { db_shader_control, .. }
             if db_shader_control & DEPTH_BEFORE_SHADER != 0
                 && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
-    ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
-        && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
+    ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20));
+    let early_depth = eligible_early
+        && (early_depth() || blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS);
     let l = lower::lower_with_exits(
         &lower::Parts {
             native,

@@ -167,6 +167,22 @@ pub(crate) struct Translated {
 }
 
 #[cfg(windows)]
+pub(crate) static DIRECT_SPIRV_SKIP: [std::sync::atomic::AtomicU64; 6] = [
+    std::sync::atomic::AtomicU64::new(0), // 0: root_cbv
+    std::sync::atomic::AtomicU64::new(0), // 1: root_srv
+    std::sync::atomic::AtomicU64::new(0), // 2: root_uav
+    std::sync::atomic::AtomicU64::new(0), // 3: non_const_used
+    std::sync::atomic::AtomicU64::new(0), // 4: global_mem_ops
+    std::sync::atomic::AtomicU64::new(0), // 5: compile_err
+];
+
+#[cfg(windows)]
+fn skip_direct_spirv(reason: usize) -> Option<Vec<u8>> {
+    DIRECT_SPIRV_SKIP[reason].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    None
+}
+
+#[cfg(windows)]
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -234,11 +250,14 @@ impl Shader {
                 s == victory_shader::emit::SLOT_MEMORY || s == victory_shader::emit::SLOT_STRIDES
             };
             let ours_uav = |u: u8| u == victory_shader::emit::SLOT_FAULTS;
-            if !t.host.root_cbvs.is_empty()
-                || t.host.root_srvs.iter().any(|&s| !ours_srv(s))
-                || t.host.root_uavs.iter().any(|&u| !ours_uav(u))
-            {
-                return None;
+            if !t.host.root_cbvs.is_empty() {
+                return skip_direct_spirv(0);
+            }
+            if t.host.root_srvs.iter().any(|&s| !ours_srv(s)) {
+                return skip_direct_spirv(1);
+            }
+            if t.host.root_uavs.iter().any(|&u| !ours_uav(u)) {
+                return skip_direct_spirv(2);
             }
         }
         let c = victory_shader::Container::parse(&self.container).ok()?;
@@ -246,18 +265,21 @@ impl Shader {
             .part(victory_shader::FourCC::DXIL)
             .or(c.part(victory_shader::FourCC::ACCC))?;
         let programs = victory_shader::native_programs(part.data).ok()?;
-        let prog = programs.into_iter().find(|p| {
+        let Some(prog) = programs.into_iter().find(|p| {
             p.stage == victory_shader::HwStage::Cs
                 && p.used.iter().all(|u| {
                     matches!(
                         u.root,
                         victory_shader::native::RootType::Constants
+                            | victory_shader::native::RootType::Descriptor
                             | victory_shader::native::RootType::Other(_)
                     )
                 })
-        })?;
+        }) else {
+            return skip_direct_spirv(3);
+        };
         if victory_shader::spirv::ir_bridge::has_global_mem_ops(&prog.code) {
-            return None;
+            return skip_direct_spirv(4);
         }
         let (wg, system_sgprs, thread_id_vgprs) = match &prog.io {
             victory_shader::native::StageIo::Cs(cs) => {
@@ -319,7 +341,9 @@ impl Shader {
             system_sgprs,
             thread_id_vgprs,
         };
-        let spv = victory_shader::spirv::try_compile_direct_spirv_compute_vkd3d(&prog.code, &abi)?;
+        let Some(spv) = victory_shader::spirv::try_compile_direct_spirv_compute_vkd3d(&prog.code, &abi) else {
+            return skip_direct_spirv(5);
+        };
         tracing::info!(
             hash = %self.hash,
             spirv_bytes = spv.len(),

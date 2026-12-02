@@ -82,6 +82,7 @@ fn main() {
     }
     // vkback's host settings (one definition, shared with the PE side's translation).
     emit::set_vkback_host();
+    emit::set_early_depth(true);
     if first == "--fingerprint" {
         // After every setting above: compute fingerprint from translator source hash and host settings.
         let mut out = Vec::new();

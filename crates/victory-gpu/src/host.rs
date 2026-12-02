@@ -7239,6 +7239,7 @@ struct Meter {
     last_present: windows::core::HRESULT,
     since: crate::clock::Instant,
     frames: u32,
+    five_frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -7254,6 +7255,7 @@ impl Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
             frames: 0,
+            five_frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -7289,6 +7291,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.five_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -7312,6 +7315,11 @@ impl Meter {
         if five {
             self.logged = crate::clock::Instant::now();
         }
+        let five_frames = if five {
+            std::mem::take(&mut self.five_frames) as f64
+        } else {
+            0.0
+        };
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five {
             std::mem::take(&mut self.copy_stats_frames) as f64
@@ -7540,17 +7548,23 @@ impl Meter {
                 heap_buffer_ms = crate::two(picked_ms),
                 "frame"
             );
-            gpu_profile::report(frames);
-            prep_profile::report(frames);
+            gpu_profile::report(five_frames.max(1.0));
+            prep_profile::report(five_frames.max(1.0));
             let native =
                 [0, 1, 2].map(|i| crate::device::NATIVE_COMPUTE[i].load(Ordering::Relaxed));
             let graphics =
                 [0, 1, 2].map(|i| crate::device::NATIVE_GRAPHICS[i].load(Ordering::Relaxed));
-            if native.iter().chain(&graphics).any(|&n| n > 0) {
-                let spv_hits =
-                    crate::pipeline::host::DIRECT_SPIRV_STATS[0].load(Ordering::Relaxed);
-                let spv_fallbacks =
-                    crate::pipeline::host::DIRECT_SPIRV_STATS[1].load(Ordering::Relaxed);
+            let spv_hits =
+                crate::pipeline::host::DIRECT_SPIRV_STATS[0].load(Ordering::Relaxed);
+            let spv_fallbacks =
+                crate::pipeline::host::DIRECT_SPIRV_STATS[1].load(Ordering::Relaxed);
+            let spv_skips: [u64; 6] =
+                std::array::from_fn(|i| crate::pipeline::DIRECT_SPIRV_SKIP[i].load(Ordering::Relaxed));
+            if native.iter().chain(&graphics).any(|&n| n > 0)
+                || spv_hits > 0
+                || spv_fallbacks > 0
+                || spv_skips.iter().any(|&n| n > 0)
+            {
                 tracing::info!(
                     target: "stats",
                     compute_made = native[0],
@@ -7561,6 +7575,12 @@ impl Meter {
                     graphics_without = graphics[2],
                     direct_spirv_hits = spv_hits,
                     direct_spirv_fallbacks = spv_fallbacks,
+                    skip_cbv = spv_skips[0],
+                    skip_srv = spv_skips[1],
+                    skip_uav = spv_skips[2],
+                    skip_used = spv_skips[3],
+                    skip_mem = spv_skips[4],
+                    skip_compile = spv_skips[5],
                     "native_pipelines"
                 );
             }

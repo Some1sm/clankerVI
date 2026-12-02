@@ -260,7 +260,7 @@ index 94f5d3f..739fe39 100644
  	if (!get_constant_operand(instruction, 0, &opcode))
  		return false;
  
-+	if (opcode == 0x7001u || opcode == 0x7002u)
++	if (opcode == 0x7001u)
 +		return false;
 +
  	if (instruction->getType()->getTypeID() == llvm::Type::TypeID::VoidTyID)
