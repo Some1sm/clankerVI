@@ -457,11 +457,6 @@ pub(crate) struct State {
     index_stamp: u32,
     vertex_set: Option<(u32, u32)>,
     index_set: Option<u32>,
-    /// Stages known clean since the last UAV write / barrier on this list.
-    /// Zero-initialized so a barrier at list start conservatively drains all stages.
-    uav_clean: u8,
-    /// Stages known clean since the last shader read / draw / dispatch on this list.
-    read_clean: u8,
 }
 
 impl Drop for State {
@@ -5319,8 +5314,6 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
-        self.uav_clean &= !crate::waits::COMPUTE;
-        self.read_clean &= !crate::waits::COMPUTE;
         match &mut self.batch {
             Some(batch) => batch.wrote |= crate::waits::COMPUTE,
             batch => *batch = None,
@@ -5330,11 +5323,9 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
-        self.read_clean &= !crate::waits::DRAWS;
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.uav_clean &= !crate::waits::DRAWS;
             match &mut self.batch {
                 Some(batch) => batch.wrote |= crate::waits::DRAWS,
                 batch => *batch = None,
@@ -5351,45 +5342,11 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
-        self.uav_clean = 0;
-        self.read_clean = 0;
     }
 
     pub(crate) fn synced(&mut self, stages: u8) {
-        self.uav_clean |= stages;
-        self.read_clean |= stages;
         if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
             self.batch = None;
-        }
-    }
-
-    /// Computes whether a `BarrierGroup` wait needs to be emitted for this list,
-    /// returning `(effective_stages, uav_before)` or `None` if nothing is dirty.
-    pub(crate) fn consume_barrier(&mut self, asked: crate::waits::Asked) -> Option<(u8, bool)> {
-        let stages = asked.stages();
-        let dirty_uav = crate::waits::SHADERS & !self.uav_clean;
-        let dirty_read = crate::waits::SHADERS & !self.read_clean;
-        if asked.before_uav() {
-            let uav = stages & dirty_uav;
-            if uav != 0 {
-                self.synced(uav);
-                return Some((uav, true));
-            }
-            if asked.after_uav() {
-                let rd = stages & dirty_read;
-                if rd != 0 {
-                    self.read_clean |= rd;
-                    return Some((rd, false));
-                }
-            }
-            None
-        } else {
-            let rd = stages & dirty_read;
-            if rd != 0 {
-                self.read_clean |= rd;
-                return Some((rd, false));
-            }
-            None
         }
     }
 

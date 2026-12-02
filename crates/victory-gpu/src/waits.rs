@@ -4,13 +4,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 pub(crate) const COMPUTE: u8 = 1;
 pub(crate) const DRAWS: u8 = 2;
 pub(crate) const SHADERS: u8 = COMPUTE | DRAWS;
-const UNNAMED: u16 = 4;
-const AFTER_COMPUTE: u16 = 8;
-const AFTER_DRAWS: u16 = 16;
-const AFTER_UAV: u16 = 32;
-const AFTER_SRV: u16 = 64;
-const AFTER_UNNAMED: u16 = 128;
-const BEFORE_UAV: u16 = 256;
+const UNNAMED: u8 = 4;
 
 const GLOBAL: u32 = 0;
 const TEXTURE: u32 = 1;
@@ -34,17 +28,16 @@ struct Scope {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Asked(u16);
+pub(crate) struct Asked(u8);
 
 impl Asked {
-    pub(crate) const ALL: Asked =
-        Asked((SHADERS as u16) | UNNAMED | AFTER_UNNAMED | BEFORE_UAV);
+    pub(crate) const ALL: Asked = Asked(SHADERS | UNNAMED);
 
     pub(crate) unsafe fn of(count: u32, groups: *const u8) -> Asked {
         if groups.is_null() || count > MOST {
             return Asked::ALL;
         }
-        let mut asked = 0u16;
+        let mut asked = 0;
         for g in 0..count as usize {
             let group = unsafe { groups.cast::<Group>().add(g).read_unaligned() };
             let stride = match group.kind {
@@ -77,27 +70,19 @@ impl Asked {
     }
 
     pub(crate) fn from_word(word: u64) -> Asked {
-        Asked(word as u16)
+        Asked(word as u8 & (SHADERS | UNNAMED))
     }
 
     pub(crate) fn stages(self) -> u8 {
-        (self.0 as u8) & SHADERS
+        self.0 & SHADERS
     }
 
     pub(crate) fn named(self) -> bool {
         self.0 & UNNAMED == 0
     }
-
-    pub(crate) fn before_uav(self) -> bool {
-        self.0 & BEFORE_UAV != 0
-    }
-
-    pub(crate) fn after_uav(self) -> bool {
-        self.0 & (AFTER_UAV | AFTER_UNNAMED) != 0
-    }
 }
 
-fn waited(kind: u32, scope: Scope) -> u16 {
+fn waited(kind: u32, scope: Scope) -> u8 {
     const NONE: u32 = 0;
     const NO_ACCESS: u32 = 0x8000_0000;
     const UNORDERED: u32 = 0x10;
@@ -105,15 +90,12 @@ fn waited(kind: u32, scope: Scope) -> u16 {
     const COMPUTING: u32 = 0x80 | 0x800;
     const SHADING: u32 = 0x1000 | 0x2000;
     const READS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
-    if scope.sync_before == NONE
-        || scope.access_before == NO_ACCESS
-        || scope.sync_after == NONE
-        || scope.access_after == NO_ACCESS
-    {
+    if scope.sync_before == NONE || scope.access_before == NO_ACCESS {
         return 0;
     }
     let reads = |access: u32| access != 0 && access & !READS == 0;
-    if reads(scope.access_before) && reads(scope.access_after) {
+    if reads(scope.access_before) && (reads(scope.access_after) || scope.access_after == NO_ACCESS)
+    {
         return 0;
     }
     if kind == TEXTURE {
@@ -124,38 +106,16 @@ fn waited(kind: u32, scope: Scope) -> u16 {
         }
     }
     if scope.sync_before & !(DRAWING | COMPUTING | SHADING) != 0 {
-        return (SHADERS as u16) | UNNAMED | AFTER_UNNAMED | BEFORE_UAV;
+        return SHADERS | UNNAMED;
     }
-    let mut flags = 0u16;
+    let mut stages = 0;
     if scope.sync_before & (COMPUTING | SHADING) != 0 {
-        flags |= u16::from(COMPUTE);
+        stages |= COMPUTE;
     }
     if scope.sync_before & (DRAWING | SHADING) != 0 {
-        flags |= u16::from(DRAWS);
+        stages |= DRAWS;
     }
-    if !reads(scope.access_before) {
-        flags |= BEFORE_UAV;
-    }
-    if scope.sync_after == NONE || scope.sync_after & !(DRAWING | COMPUTING | SHADING) != 0 {
-        flags |= AFTER_UNNAMED;
-    } else {
-        if scope.sync_after & (COMPUTING | SHADING) != 0 {
-            flags |= AFTER_COMPUTE;
-        }
-        if scope.sync_after & (DRAWING | SHADING) != 0 {
-            flags |= AFTER_DRAWS;
-        }
-    }
-    if scope.access_after == 0
-        || scope.access_after & UNORDERED != 0
-        || scope.access_after & !(READS | UNORDERED) != 0
-    {
-        flags |= AFTER_UAV;
-    }
-    if scope.access_after & READS != 0 {
-        flags |= AFTER_SRV;
-    }
-    flags
+    stages
 }
 
 #[cfg(windows)]
@@ -191,65 +151,6 @@ pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
         SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
         AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-    }
-}
-
-/// Narrowed global barrier preserving `SyncAfter` and `AccessAfter` from the
-/// title's `BarrierGroup` calls when all waited barriers target shading stages.
-/// Pure WAR waits (`!uav_before`) emit execution-only barriers (`NO_ACCESS`)
-/// so RADV skips L0/L1/L2 cache flushes.
-#[cfg(windows)]
-pub(crate) fn barrier_for(
-    asked: Asked,
-    effective_stages: u8,
-    uav_before: bool,
-) -> D3D12_GLOBAL_BARRIER {
-    let mut before = 0;
-    if effective_stages & COMPUTE != 0 {
-        before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
-    }
-    if effective_stages & DRAWS != 0 {
-        before |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
-    }
-    let sync_after = if asked.0 & AFTER_UNNAMED != 0
-        || asked.0 & (AFTER_COMPUTE | AFTER_DRAWS) == 0
-    {
-        D3D12_BARRIER_SYNC_ALL_SHADING
-    } else {
-        let mut s = 0;
-        if asked.0 & AFTER_COMPUTE != 0 {
-            s |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
-        }
-        if asked.0 & AFTER_DRAWS != 0 {
-            s |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
-        }
-        D3D12_BARRIER_SYNC(s)
-    };
-    let (access_before, access_after) = if !uav_before {
-        (
-            D3D12_BARRIER_ACCESS_NO_ACCESS,
-            D3D12_BARRIER_ACCESS_NO_ACCESS,
-        )
-    } else if asked.0 & (AFTER_UAV | AFTER_UNNAMED) != 0 || asked.0 & AFTER_SRV == 0 {
-        let mut a = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
-        if asked.0 & AFTER_SRV != 0 && asked.0 & AFTER_UNNAMED == 0 {
-            a |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
-        }
-        (
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            D3D12_BARRIER_ACCESS(a),
-        )
-    } else {
-        (
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-        )
-    };
-    D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC(before),
-        SyncAfter: sync_after,
-        AccessBefore: access_before,
-        AccessAfter: access_after,
     }
 }
 

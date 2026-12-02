@@ -2230,18 +2230,8 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         match precise {
             Some(precise) => {
-                let mut emit = None;
-                with_state(this, |_, state| {
-                    emit = state.consume_barrier(asked);
-                });
-                if let Some((effective_stages, uav_before)) = emit {
-                    unsafe {
-                        crate::waits::record(
-                            precise,
-                            &crate::waits::barrier_for(asked, effective_stages, uav_before),
-                        )
-                    };
-                }
+                with_state(this, |_, state| state.synced(asked.stages()));
+                unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
             }
             None => {
                 with_state(this, |_, state| state.synced(crate::waits::SHADERS));
