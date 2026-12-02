@@ -21,7 +21,7 @@ Measured at **2560x1440** (Series X profile, FSR `3.1.6` scale `0.50`, `VICTORY_
 |---|---:|---:|---|
 | **RT OFF** (`8T` refresh, `512`-job batch, FSR `3.1.6`) | **`36.5–38.5 FPS`** (`6.2k–7.0k` draws)<br>**`33.6–35.9 FPS`** (`7.6k–8.1k` draws) | `26.0–27.4 ms`<br>`27.8–29.8 ms` | `FSR 3.1.6` saves **`5.45 ms/frame`** outdoors vs. emulated FSR `4.1.1` on RDNA 3 |
 | **RT ON — Software BVH** (`VICTORY_HW_BVH=0`) | `3.5–3.7 FPS` | `271–289 ms` | Fallback shader-emulated BVH box/triangle math |
-| **RT ON — HW `RADV.bvh64` + `VICTORY_BVH_IN_PLACE=1`** | **`30.6–32.57 FPS`** (`7.8k–8.5k` draws)<br>**`39.7–41.3 FPS`** (`4.3k` draws) | **`30.7–32.7 ms`**<br>`24.2–25.2 ms` | **`8.4×` faster than SW BVH**; with `VICTORY_HOT_OPEN=4` + parallel prep (`WIDE_PLAN_STEPS=128`, `Batch::fill(32,16)`), `preparing_ms` drops from `7.4–15.9 ms` to **`2.03 ms`** at `8.5k` draws (`115s` RT ON run, zero `0x887A0005`) |
+| **RT ON — HW `RADV.bvh64` + `VICTORY_BVH_IN_PLACE=1`** | **`30.09–33.38 FPS`** (`8.0k–8.3k` draws)<br>**`38.59–41.70 FPS`** (`4.3k–4.45k` draws, `veh=true`) | **`29.96–33.23 ms`**<br>`23.98–25.91 ms` | **`8.4×` faster than SW BVH**; default `VICTORY_HOT_OPEN=4` + parallel prep (`WIDE_PLAN_STEPS=128`, `Batch::fill(32,16)`) lifts `8.0k–8.3k`-draw RT ON from `26.15–29.41 FPS` (`preparing_ms = 5.0–13.06 ms`) to **`30.09–33.38 FPS`** (`preparing_ms = 3.44–4.12 ms`) and `veh=true` scenes to **`38.59–41.70 FPS`** (`preparing_ms = 2.45–3.12 ms`, `sender busy_ms = 6.97–8.41 ms`; `115s` RT ON run, zero `0x887A0005`) |
 
 ## Key Implemented Features
 
@@ -134,7 +134,7 @@ Place user-supplied DLLs under `$VICTORY_XMEM_DIR/dlls/` (default `~/.cache/vict
 | `VICTORY_BACKEND` | `d3d12` (default) or `vulkan` (initializes `victory-vk` Vulkan 1.4 backend alongside runtime) |
 | `VICTORY_DIRECT_SPIRV` / `VICTORY_DIRECT_SPIRV_HASHES` | `0` (default) or `1` (pass eligible RDNA2 → SPIR-V 1.6 compute modules straight through `vkd3d-proton` Set 102 ABI, optional CSV hash filter) |
 | `VICTORY_DIRECT_BDA` | `0` (default, stable) or `1` (opt-in experimental `OP_BDA_LOAD_U32X4`/`OP_BDA_STORE_U32X4` gated by `MEMORY_IN_PLACE`) |
-| `VICTORY_HOT_OPEN` | Consecutive-frame threshold (`2..=64`, e.g. `4`) to keep repeatedly written view blocks unguarded for 128 frames (`macbox-gdk` port) |
+| `VICTORY_HOT_OPEN` | Consecutive-frame threshold (`2..=64`, default `4` in `play-proton.sh`) to keep repeatedly written view blocks unguarded for 128 frames (`macbox-gdk` port) |
 | `VICTORY_TRANSLATE_CLZERO` | `0` (leave) or `1` (force) AMD `clzero` loop translation at image load (auto-enabled when `!host_supports_clzero()`) |
 | `VICTORY_GPU_PROFILE` / `VICTORY_GPU_PROFILE_SAMPLE` | Set `1` to enable release D3D12 timestamp profiling (Top-25 pipelines, default 1-in-`32` unbiased sampling; 0 overhead when off) |
 | `VICTORY_PREP_PROFILE` | Set `1` to log per-frame `preparing_ms` phase breakdown (`lock_pre`, `ask`, `front`, `steps`, `fill`, `flush`, `card`, `heaps`, `send`) |
