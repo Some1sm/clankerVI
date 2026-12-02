@@ -2007,6 +2007,7 @@ pub fn host_settings() -> [u32; 4] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna()
+            | (1 << 22)
             | (u32::from(skip_buffer_bounds()) << 23)
             | (u32::from(direct_record_slot()) << 24)
             | (u32::from(flat_memory()) << 25)
@@ -2862,7 +2863,8 @@ impl<'a> Lower<'a> {
             fault_tag: None,
             sick: false,
             sick_marks: HashMap::new(),
-            memory_read_only: !crate::spill::is_spilled(x.native)
+            memory_read_only: host_vkback()
+                && !crate::spill::is_spilled(x.native)
                 && !p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                     let n = i.name();
                     n.starts_with("global_store_") || n.starts_with("global_atomic_")
