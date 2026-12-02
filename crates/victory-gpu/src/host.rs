@@ -1150,6 +1150,7 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
     pub(crate) arena_uses: std::sync::atomic::AtomicBool,
+    pub(crate) title_kind: std::sync::atomic::AtomicU32,
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
@@ -3565,6 +3566,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
+                title_kind: std::sync::atomic::AtomicU32::new(0),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]

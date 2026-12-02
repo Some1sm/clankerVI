@@ -68,11 +68,28 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+#[cfg(windows)]
+static QUEUE_SUBMITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {
     crate::list::thin::line(frames);
     behind::line(frames);
+    let c = QUEUE_SUBMITS
+        .each_ref()
+        .map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames);
+    if c.iter().any(|&v| v > 0.0) {
+        tracing::info!(
+            "queue submissions per frame: direct={:.1} ({:.1} lists), compute={:.1} ({:.1} lists), copy={:.1} ({:.1} lists)",
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            c[4],
+            c[5],
+        );
+    }
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or it will once
@@ -97,7 +114,7 @@ pub(crate) extern "system" fn create(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(?desc, "command queue");
+    tracing::info!(?desc, "command queue");
     let queue = Box::new(Queue {
         object: if crate::device::newer() {
             Object::new(&NEWER_FUNCTIONS)
@@ -133,7 +150,7 @@ pub(crate) extern "system" fn create_x(
     let Some(&x) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(desc = ?x, "console command queue");
+    tracing::info!(desc = ?x, "console command queue");
     let desc = QueueDesc {
         kind: x.kind,
         priority: 0,
@@ -166,6 +183,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     crate::timeline::title_thread();
     #[cfg(windows)]
     if crate::host::host().is_some() {
+        if let Some(base) = match queue(this).kind {
+            0 => Some(0),
+            2 => Some(2),
+            3 => Some(4),
+            _ => None,
+        } {
+            QUEUE_SUBMITS[base].fetch_add(1, Ordering::Relaxed);
+            QUEUE_SUBMITS[base + 1].fetch_add(u64::from(count), Ordering::Relaxed);
+        }
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         behind::submit(this, lists);

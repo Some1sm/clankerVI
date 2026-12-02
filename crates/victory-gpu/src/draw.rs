@@ -4098,10 +4098,15 @@ impl State {
         let prof = crate::host::gpu_profile::before(&list.list);
         unsafe { list.list.Dispatch(x, y, z) };
         if prof.is_some() {
+            let stage = if list.title_kind.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+                crate::host::gpu_profile::Stage::AsyncCompute
+            } else {
+                crate::host::gpu_profile::Stage::Compute
+            };
             crate::host::gpu_profile::after(
                 &list.list,
                 prof,
-                crate::host::gpu_profile::Stage::Compute,
+                stage,
                 p.pso.as_raw() as usize,
                 &p.name,
             );
@@ -5670,7 +5675,11 @@ impl State {
         };
         if prof.is_some() {
             let stage = if kind == DISPATCH {
-                crate::host::gpu_profile::Stage::IndirectCompute
+                if list.title_kind.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+                    crate::host::gpu_profile::Stage::AsyncIndirectCompute
+                } else {
+                    crate::host::gpu_profile::Stage::IndirectCompute
+                }
             } else if kind == MESH {
                 crate::host::gpu_profile::Stage::IndirectMesh
             } else {

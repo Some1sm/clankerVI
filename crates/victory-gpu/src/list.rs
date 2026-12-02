@@ -263,6 +263,9 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
         return Some(recorded);
     }
     let empty = fresh_list()?;
+    empty
+        .title_kind
+        .store(list.kind, std::sync::atomic::Ordering::Relaxed);
     empty.close();
     if list.borrow_recording {
         Some(empty)
@@ -401,6 +404,9 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    fresh
+        .title_kind
+        .store(list.kind, std::sync::atomic::Ordering::Relaxed);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -667,7 +673,11 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         host: crate::host::host()
             .filter(|_| !thin)
             .and_then(|h| match h.new_list() {
-                Ok(list) => Some(list),
+                Ok(list) => {
+                    list.title_kind
+                        .store(kind, std::sync::atomic::Ordering::Relaxed);
+                    Some(list)
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "no host command list");
                     None
@@ -748,7 +758,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
         if list.borrow_recording && list.host.is_none() {
             list.host = fresh_list();
-            if list.host.is_none() {
+            if let Some(h) = &list.host {
+                h.title_kind
+                    .store(list.kind, std::sync::atomic::Ordering::Relaxed);
+            } else {
                 crate::host::fail(format_args!("no command list for the next recording"));
             }
             list.state
@@ -756,7 +769,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                 .unwrap_or_else(|e| e.into_inner())
                 .reset(pipeline);
         } else {
+            let kind = list.kind;
             with_state(this, |host, state| {
+                host.title_kind
+                    .store(kind, std::sync::atomic::Ordering::Relaxed);
                 host.reset();
                 state.reset(pipeline);
             });

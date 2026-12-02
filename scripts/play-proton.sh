@@ -248,7 +248,7 @@ if (( VKBACK == 1 )); then
     export VKB_LIVE_LOG="${VKB_LIVE_LOG:-$VKB_LIVE_DIR/vk.log}"
     mkdir -p "$VKB_LIVE_DIR"
 else
-    export RADV_PERFTEST="${RADV_PERFT-pswave32,gewave32}"
+    export RADV_PERFTEST="${RADV_PERFTEST:-pswave32,gewave32}"
     export VICTORY_WARM_SKIP="${VICTORY_WARM_SKIP:-1}"
     export VICTORY_SKIP_MEM_FAULTS="${VICTORY_SKIP_MEM_FAULTS:-0}"
     export VICTORY_DIRECT_RECORD_SLOT="${VICTORY_DIRECT_RECORD_SLOT:-0}"

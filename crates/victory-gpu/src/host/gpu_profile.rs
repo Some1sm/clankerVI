@@ -20,9 +20,11 @@ const PAIRS: usize = 1 << 16;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Stage {
     Compute,
+    AsyncCompute,
     Draw,
     Mesh,
     IndirectCompute,
+    AsyncIndirectCompute,
     IndirectDraw,
     IndirectMesh,
 }
@@ -31,9 +33,11 @@ impl Stage {
     fn tag(self) -> &'static str {
         match self {
             Stage::Compute => "CS",
+            Stage::AsyncCompute => "ACS",
             Stage::Draw => "GFX",
             Stage::Mesh => "MS",
             Stage::IndirectCompute => "IND-CS",
+            Stage::AsyncIndirectCompute => "IND-ACS",
             Stage::IndirectDraw => "IND-GFX",
             Stage::IndirectMesh => "IND-MS",
         }
@@ -268,7 +272,9 @@ pub(crate) fn report(frames: f64) {
 
     let stages = [
         Stage::Compute,
+        Stage::AsyncCompute,
         Stage::IndirectCompute,
+        Stage::AsyncIndirectCompute,
         Stage::Mesh,
         Stage::IndirectMesh,
         Stage::Draw,
