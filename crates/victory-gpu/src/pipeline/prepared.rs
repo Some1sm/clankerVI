@@ -73,7 +73,6 @@ fn save(path: &Path, name: &str, blob: &[u8]) -> io::Result<()> {
         f.write_all(name.as_bytes())?;
         f.write_all(blake3::hash(blob).as_bytes())?;
         f.write_all(blob)?;
-        f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)
     })();

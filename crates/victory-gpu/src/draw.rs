@@ -3357,14 +3357,22 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
-        let span = std::time::Duration::from_millis(250);
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains.
+        // surfaces at 192 MB a frame) gets three times the bytes and 750 ms until it
+        // drains; in steady gameplay/driving, pace each pass to `VICTORY_TEXTURE_BUDGET_MS`
+        // (default 3 ms) so streaming bursts spread across frames without starving the GPU.
         let (per_frame, span) = if on_time >= 1024 {
-            (per_frame * 3, span * 3)
+            (per_frame * 3, std::time::Duration::from_millis(750))
         } else {
-            (per_frame, span)
+            static BUDGET_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let ms = *BUDGET_MS.get_or_init(|| {
+                std::env::var("VICTORY_TEXTURE_BUDGET_MS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(3)
+                    .clamp(1, 250)
+            });
+            (per_frame, std::time::Duration::from_millis(ms))
         };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.

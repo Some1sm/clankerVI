@@ -360,9 +360,18 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads (`VICTORY_PSO_WAIT_MS`, default 5 ms
+/// so uncached world-geometry shaders compile asynchronously instead of hitching driving).
 fn wait_budget() -> Duration {
-    std::time::Duration::from_millis(500)
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PSO_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5)
+            .clamp(0, 500);
+        Duration::from_millis(ms)
+    })
 }
 
 /// As [`wait_budget`], for passes over the screen. Below the title's 30 s
