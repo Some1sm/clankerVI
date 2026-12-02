@@ -22,6 +22,7 @@ Measured at **2560x1440** (Series X profile, FSR `3.1.6` scale `0.50`, `VICTORY_
 | **RT OFF** (`8T` refresh, `512`-job batch, FSR `3.1.6`) | **`36.5–38.5 FPS`** (`6.2k–7.0k` draws)<br>**`33.6–35.9 FPS`** (`7.6k–8.1k` draws) | `26.0–27.4 ms`<br>`27.8–29.8 ms` | `FSR 3.1.6` saves **`5.45 ms/frame`** outdoors vs. emulated FSR `4.1.1` on RDNA 3 |
 | **RT ON — Software BVH** (`VICTORY_HW_BVH=0`) | `3.5–3.7 FPS` | `271–289 ms` | Fallback shader-emulated BVH box/triangle math |
 | **RT ON — HW `RADV.bvh64` + `VICTORY_BVH_IN_PLACE=1`** | **`27.20 FPS` avg** (`7.84k` avg draws, peak **`32.94 FPS`**)<br>**`30.09–33.38 FPS`** (`8.0k–8.3k` draws)<br>**`38.59–41.70 FPS`** (`4.3k–4.45k` draws, `veh=true`) | `30.36–53.42 ms`<br>**`29.96–33.23 ms`**<br>`23.98–25.91 ms` | **`8.4×` faster than SW BVH**; global `DEPTH_BEFORE_SHADER` Early-Z (`VICTORY_EARLY_DEPTH=0` opt-out), power-of-2 bitmask `SLOT_MEMORY` fault hashing, and `make_waiting` lock batching raise heavy open-world `115s` RT ON FPS from `26.73 FPS` mean (`min 2.94`, `7.49k` avg draws, `preparing_ms = 7.40 ms`) to **`27.20 FPS` mean** (`min 18.72`, `max 32.94`, `7.84k` avg draws, **`preparing_ms = 5.23 ms`** — `-29.3%`), zero `0x887A0005` |
+| **RT ON — HW `RADV.bvh64` (Latest `main`)** | **`40–50 FPS`** walking (`46.14` mean, bench peak **`54.28 FPS`**)<br>**`30–40 FPS`** driving *(with frame drops)* | `18.4–25.0 ms`<br>`25.0–33.3 ms` | ReBAR SAM ON, `RADV_PERFTEST=cswave32,pswave32,gewave32`, `VICTORY_SKIP_MEM_FAULTS=1`, `VICTORY_DIRECT_RECORD_SLOT=1`, `VICTORY_SKIP_BUFFER_BOUNDS=1`, 32-bit `bvh_hw_radv` traversal, narrowed DX12 `EnhancedBarrier`s & dirty-UAV tracking; `0` `0x887A0005` |
 
 ## Key Implemented Features
 
@@ -136,6 +137,7 @@ Place user-supplied DLLs under `$VICTORY_XMEM_DIR/dlls/` (default `~/.cache/vict
 | `VICTORY_BACKEND` | `d3d12` (default) or `vulkan` (initializes `victory-vk` Vulkan 1.4 backend alongside runtime) |
 | `VICTORY_DIRECT_SPIRV` / `VICTORY_DIRECT_SPIRV_HASHES` | `0` (default) or `1` (pass eligible RDNA2 → SPIR-V 1.6 compute modules straight through `vkd3d-proton` Set 102 ABI, optional CSV hash filter) |
 | `VICTORY_DIRECT_BDA` | `0` (default, stable) or `1` (opt-in experimental `OP_BDA_LOAD_U32X4`/`OP_BDA_STORE_U32X4` gated by `MEMORY_IN_PLACE`) |
+| `VICTORY_SKIP_MEM_FAULTS` / `VICTORY_DIRECT_RECORD_SLOT` / `VICTORY_SKIP_BUFFER_BOUNDS` | Native shader fast paths (`1` by default in `play-proton.sh`): skip divergent `SLOT_FAULTS` stores, read `word3 & RECORD_SLOTS` directly instead of Cuckoo hash probes, and skip per-access buffer length clamping (`0` disables each) |
 | `VICTORY_HOT_OPEN` | Consecutive-frame threshold (`2..=64`, default `4` in `play-proton.sh`) to keep repeatedly written view blocks unguarded for 128 frames (`macbox-gdk` port) |
 | `VICTORY_TRANSLATE_CLZERO` | `0` (leave) or `1` (force) AMD `clzero` loop translation at image load (auto-enabled when `!host_supports_clzero()`) |
 | `VICTORY_GPU_PROFILE` / `VICTORY_GPU_PROFILE_SAMPLE` | Set `1` to enable release D3D12 timestamp profiling (Top-25 pipelines, default 1-in-`32` unbiased sampling; 0 overhead when off) |
