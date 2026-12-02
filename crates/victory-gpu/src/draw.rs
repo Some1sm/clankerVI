@@ -3355,7 +3355,7 @@ impl State {
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and 750 ms until it
         // drains; in steady gameplay/driving, pace each pass to `VICTORY_TEXTURE_BUDGET_MS`
-        // (default 3 ms) so streaming bursts spread across frames without starving the GPU.
+        // (`VICTORY_TEXTURE_BUDGET_MS`, default 25 ms) so streaming bursts spread across frames without leaving distant buildings un-uploaded.
         let (per_frame, span) = if on_time >= 1024 {
             (per_frame * 3, std::time::Duration::from_millis(750))
         } else {
@@ -3364,7 +3364,7 @@ impl State {
                 std::env::var("VICTORY_TEXTURE_BUDGET_MS")
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
-                    .unwrap_or(3)
+                    .unwrap_or(25)
                     .clamp(1, 250)
             });
             (per_frame, std::time::Duration::from_millis(ms))
