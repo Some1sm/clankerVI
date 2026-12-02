@@ -266,6 +266,44 @@ pub(crate) fn report(frames: f64) {
     let mut ranked: Vec<((usize, Stage), Agg)> = state.pipelines.drain().collect();
     ranked.sort_unstable_by_key(|(_, a)| std::cmp::Reverse(a.ticks));
 
+    let stages = [
+        Stage::Compute,
+        Stage::IndirectCompute,
+        Stage::Mesh,
+        Stage::IndirectMesh,
+        Stage::Draw,
+        Stage::IndirectDraw,
+    ];
+    let stage_summary: Vec<String> = stages
+        .iter()
+        .filter_map(|&st| {
+            let (mut ticks, mut calls, mut count) = (0u64, 0u64, 0usize);
+            for ((_, s), agg) in &ranked {
+                if *s == st {
+                    ticks += agg.ticks;
+                    calls += agg.calls;
+                    count += 1;
+                }
+            }
+            (count > 0).then(|| {
+                format!(
+                    "{}={:.2}ms ({:.1}%, {:.0}c/{}p)",
+                    st.tag(),
+                    to_ms(ticks),
+                    ticks as f64 * 100.0 / total_ticks,
+                    calls as f64 / frames,
+                    count
+                )
+            })
+        })
+        .collect();
+
+    tracing::info!(
+        "gpu_profile: by_stage ({} pipelines, total={:.2} ms/frame): {}",
+        ranked.len(),
+        total_ms,
+        stage_summary.join(" | "),
+    );
     tracing::info!(
         "gpu_profile: top {} pipelines (total_measured={:.2} ms/frame, lost={:.1}/frame)",
         ranked.len().min(25),

@@ -83,6 +83,8 @@ fn main() {
     // vkback's host settings (one definition, shared with the PE side's translation).
     emit::set_vkback_host();
     emit::set_early_depth(true);
+    emit::set_host_bvh64(std::env::var("VICTORY_HW_BVH").ok().as_deref() != Some("0"));
+    emit::set_host_direct_bda(std::env::var("VICTORY_DIRECT_BDA").ok().as_deref() == Some("1"));
     if first == "--fingerprint" {
         // After every setting above: compute fingerprint from translator source hash and host settings.
         let mut out = Vec::new();
@@ -93,8 +95,21 @@ fn main() {
         }
         out.extend_from_slice(&emit::raw_views().to_le_bytes());
         out.extend_from_slice(&emit::view_heap_limit().to_le_bytes());
-        for (k, v) in std::env::vars_os() {
-            if let Some(ks) = k.to_str() && ks.starts_with("VICTORY_") {
+        const SHADER_ENVS: &[&str] = &[
+            "VICTORY_DEAD_MARKERS",
+            "VICTORY_DIRECT_BDA",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_FLAT_PAST",
+            "VICTORY_HW_BVH",
+            "VICTORY_LOOP_PROBE",
+            "VICTORY_RAY_PROBE",
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_SHADOW_MASK",
+            "VICTORY_SICK",
+            "VICTORY_WRITE_PAGES",
+        ];
+        for &ks in SHADER_ENVS {
+            if let Some(v) = std::env::var_os(ks) {
                 out.extend_from_slice(ks.as_bytes());
                 out.push(b'=');
                 out.extend_from_slice(v.to_string_lossy().as_bytes());

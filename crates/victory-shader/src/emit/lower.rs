@@ -28,6 +28,10 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+/// Coalesces consecutive loads of title memory sharing an address pair into one flat-window lookup.
+#[path = "memory_flat.rs"]
+mod memory_flat;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -706,6 +710,12 @@ struct Lower<'a> {
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
+    /// Loads by address may use `vkback`'s read-only title-window binding (`memory_flat_window`).
+    memory_read_only: bool,
+    /// `global_load_*` instructions already lowered as part of an earlier flat load run.
+    flat_done: HashSet<(usize, usize)>,
+    /// Number of loads coalesced onto an earlier load's flat view (`memory_loads`).
+    memory_shared: u32,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1997,6 +2007,11 @@ pub fn host_settings() -> [u32; 4] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna()
+            | (u32::from(skip_buffer_bounds()) << 23)
+            | (u32::from(direct_record_slot()) << 24)
+            | (u32::from(flat_memory()) << 25)
+            | (u32::from(skip_mem_faults()) << 26)
+            | (u32::from(host_vkback()) << 28)
             | (u32::from(super::early_depth()) << 29)
             | (u32::from(host_direct_bda()) << 30)
             | (u32::from(host_bvh64()) << 31),
@@ -2006,6 +2021,55 @@ pub fn host_settings() -> [u32; 4] {
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_BVH64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_DIRECT_BDA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_VKBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the translator was configured for the native Vulkan (`vkback`) backend
+/// (`set_vkback_host`).
+pub fn host_vkback() -> bool {
+    HOST_VKBACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `memory_flat_window` emits the `FLAT_PAST` diagnostic branch and host-visible atomics
+/// (`VICTORY_FLAT_PAST=1`). Default off to avoid thousands of PCIe atomics and blocked load scheduling.
+fn host_flat_past() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FLAT_PAST").ok().as_deref() == Some("1"))
+}
+
+/// Whether `memory_from_entry` skips the divergent `SLOT_FAULTS` miss-logging branch (`VICTORY_SKIP_MEM_FAULTS=1`).
+fn skip_mem_faults() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SKIP_MEM_FAULTS").ok().as_deref() == Some("1"))
+}
+
+/// Whether `Lower::memory` uses the 2 GiB `RECORDS_CHUNKS` flat views (`VICTORY_FLAT_MEMORY=1`).
+pub(super) fn flat_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FLAT_MEMORY").ok().as_deref() == Some("1"))
+}
+
+/// Whether `Lower::at` skips per-access buffer length clamping (`VICTORY_SKIP_BUFFER_BOUNDS=1`),
+/// allowing `opt::DEAD` to strip `record_range()` length decoding and `RECORD_TAG` checks.
+fn skip_buffer_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_BUFFER_BOUNDS")
+            .ok()
+            .as_deref()
+            == Some("1")
+    })
+}
+
+/// Whether `Lower::record_slot` reads `word3 & RECORD_SLOTS` directly instead of probing `places` (`VICTORY_DIRECT_RECORD_SLOT=1`).
+fn direct_record_slot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DIRECT_RECORD_SLOT")
+            .ok()
+            .as_deref()
+            == Some("1")
+    })
+}
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
@@ -2029,8 +2093,10 @@ pub fn set_host_direct_bda(on: bool) {
 pub const VKBACK_RAW_VIEWS: u32 = 1 << 21;
 
 /// Configures `victory-shader` host settings for the native Vulkan (`vkback`) backend:
-/// waves up to 64 lanes, RDNA float semantics, and raw view twin slots at `VKBACK_RAW_VIEWS`.
+/// waves up to 64 lanes, RDNA float semantics, flat title-window memory, and raw view
+/// twin slots at `VKBACK_RAW_VIEWS`.
 pub fn set_vkback_host() {
+    HOST_VKBACK.store(true, std::sync::atomic::Ordering::Relaxed);
     set_host_max_wave(64);
     set_host_rdna(true);
     super::shader::set_raw_views(VKBACK_RAW_VIEWS);
@@ -2796,6 +2862,13 @@ impl<'a> Lower<'a> {
             fault_tag: None,
             sick: false,
             sick_marks: HashMap::new(),
+            memory_read_only: !crate::spill::is_spilled(x.native)
+                && !p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                    let n = i.name();
+                    n.starts_with("global_store_") || n.starts_with("global_atomic_")
+                }),
+            flat_done: HashSet::new(),
+            memory_shared: 0,
         }
     }
 
@@ -3455,7 +3528,8 @@ impl<'a> Lower<'a> {
                 .iter()
                 .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
             if header
-                && !(exits && shadow_mask::bounded_loop(p.blocks[b].offset, self.iteration_limit()))
+                && !(exits
+                    && shadow_mask::bounded_loop(p.blocks[b].offset, self.iteration_limit()))
             {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -4810,8 +4884,126 @@ impl<'a> Lower<'a> {
     }
 
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        if host_vkback() {
+            return self.memory_flat_window(lo, hi, guard, store);
+        }
+        if flat_memory()
+            && super::shader::records() != 0
+            && !self.ray_probe
+            && !self.loop_probe
+            && self.fault_tag.is_none()
+        {
+            let coherent = if crate::spill::is_spilled(self.x.native) {
+                0x4000
+            } else {
+                0
+            };
+            let read_only = !store && self.memory_read_only;
+            let access = if read_only { 0 } else { 0x1000 | coherent };
+            self.page_there = Some(self.s.m.bool(true));
+            return self.address_view(lo, hi, true, access);
+        }
         let (page, number, start) = self.memory_dir_entry(lo, hi);
         self.memory_from_entry(lo, hi, page, number, start, guard, store)
+    }
+
+    /// Title memory at the 40-bit address `lo`, `hi` for `vkback`'s flat window
+    /// (`FLAT_VIEWS`, `FLAT_PAST`, `USER_MEMORY_BASE`): avoids `SLOT_MEMORY` / `SLOT_FAULTS`.
+    fn memory_flat_window(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        use super::shader::{
+            FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEWS,
+            TITLE_ADDRESS_BITS, USER_MEMORY_BASE,
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k_hi, k_lo, k8) = (
+            k(self, 32 - FLAT_SLICE_BITS),
+            k(self, FLAT_SLICE_BITS),
+            k(self, 0xFF),
+        );
+        let high = self.s.m.bin(c, Bin::And, hi, k8);
+        let high = self.s.m.bin(c, Bin::Shl, high, k_hi);
+        let low = self.s.m.bin(c, Bin::LShr, lo, k_lo);
+        let slice = self.s.m.bin(c, Bin::Or, high, low);
+        let views = k(self, FLAT_VIEWS);
+        debug_assert_eq!(FLAT_VIEWS, 1 << (TITLE_ADDRESS_BITS - FLAT_SLICE_BITS));
+        let slice = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slice, views]);
+        self.s.m.tag(slice, Tag::Clamp);
+        self.page_there = Some(self.s.m.cmp(c, pred::IULT, slice, views));
+        let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+        let slot = self.s.m.bin(c, Bin::Add, base, slice);
+        let coherent = if crate::spill::is_spilled(self.x.native) {
+            0x4000
+        } else {
+            0
+        };
+        let read_only = !store && self.memory_read_only;
+        let uav = if read_only { 0 } else { 0x1000 | coherent };
+        let h = self.s.heap_handle(c, slot, true, (11 | uav, 0));
+        let within = k(self, (1 << FLAT_SLICE_BITS) - 1);
+        let byte = self.s.m.bin(c, Bin::And, lo, within);
+        if host_flat_past() {
+            let mut past = self.s.m.cmp(c, pred::IUGE, slice, views);
+            if let Some(g) = guard {
+                past = self.s.m.bin(c, Bin::And, past, g);
+            }
+            let noting = self.begin_guarded(Some(past));
+            let c = self.cur;
+            let past_slot = k(self, FLAT_PAST);
+            let at = self.s.m.bin(c, Bin::Add, base, past_slot);
+            let counter = self.s.heap_handle(c, at, false, (11 | 0x1000, 0));
+            let (iu, zero, one, four, mask, void) = (
+                self.s.m.undef(i32t),
+                k(self, 0),
+                k(self, 1),
+                k(self, 4),
+                self.s.m.i8(3),
+                self.s.t.void,
+            );
+            self.s.op(
+                c,
+                "atomicBinOp.i32",
+                Attr::NoUnwind,
+                i32t,
+                78,
+                &[counter, zero, zero, iu, iu, one],
+            );
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[counter, four, iu, lo, hi, iu, iu, mask, four],
+            );
+            let id = 0u32;
+            let entry = FLAT_PAST_TABLE + (id % FLAT_PAST_ENTRIES) * 16;
+            let (at_count, at_rest, idv, mask3) = (
+                k(self, entry),
+                k(self, entry + 4),
+                k(self, id),
+                self.s.m.i8(7),
+            );
+            self.s.op(
+                c,
+                "atomicBinOp.i32",
+                Attr::NoUnwind,
+                i32t,
+                78,
+                &[counter, zero, at_count, iu, iu, one],
+            );
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[counter, at_rest, iu, idv, lo, hi, iu, mask3, four],
+            );
+            self.end_guarded(noting, &[]);
+        }
+        (h, byte)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4838,38 +5030,40 @@ impl<'a> Lower<'a> {
         // branch: the notes lie in the PC's memory, and a store there with
         // every node of every ray would be most of what a trace does.
         let zero = k(self, 0);
-        let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
-        if let Some(g) = guard {
-            missing = self.s.m.bin(c, Bin::And, missing, g);
+        if !skip_mem_faults() || self.loop_probe || self.fault_tag.is_some() {
+            let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+            if let Some(g) = guard {
+                missing = self.s.m.bin(c, Bin::And, missing, g);
+            }
+            let mask = k(self, (MEMORY_FAULTS / 2) - 1);
+            let faults = self.s.root_uav_handle(SLOT_FAULTS);
+            let noting = self.begin_guarded(Some(missing));
+            let c = self.cur;
+            let place = self.s.m.bin(c, Bin::And, page, mask);
+            let one = k(self, 1);
+            let place = self.s.m.bin(c, Bin::Add, place, one);
+            let k2 = k(self, 2);
+            let place = self.s.m.bin(c, Bin::Shl, place, k2);
+            let void = self.s.t.void;
+            let mask = self.s.m.i8(1);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, place, iu, page, iu, iu, iu, mask, align],
+            );
+            if self.loop_probe {
+                self.loop_probe_missing(lo, hi);
+            }
+            if let Some(tag) = self.fault_tag {
+                let tag = self.s.m.i32(tag);
+                let slot = self.s.m.bin(self.cur, Bin::LShr, place, k2);
+                self.loop_probe_store_at(super::loop_probe::TAGS, slot, 1, 0, tag);
+            }
+            self.end_guarded(noting, &[]);
         }
-        let mask = k(self, (MEMORY_FAULTS / 2) - 1);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let noting = self.begin_guarded(Some(missing));
-        let c = self.cur;
-        let place = self.s.m.bin(c, Bin::And, page, mask);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
-        if self.loop_probe {
-            self.loop_probe_missing(lo, hi);
-        }
-        if let Some(tag) = self.fault_tag {
-            let tag = self.s.m.i32(tag);
-            let slot = self.s.m.bin(self.cur, Bin::LShr, place, k2);
-            self.loop_probe_store_at(super::loop_probe::TAGS, slot, 1, 0, tag);
-        }
-        self.end_guarded(noting, &[]);
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
         let copy = if store {
@@ -4887,9 +5081,11 @@ impl<'a> Lower<'a> {
         } else {
             0
         };
+        let read_only = !store && self.memory_read_only;
+        let uav = if read_only { 0 } else { 0x1000 | coherent };
         let h = self
             .s
-            .heap_handle(c, slot, true, (11 | 0x1000 | coherent, 0));
+            .heap_handle_at(c, slot, false, true, (11 | uav, 0), true);
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -5046,6 +5242,18 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg: areg, .. }) = *addr else {
             return Err("a global address not in VGPRs");
         };
+        if !host_direct_bda()
+            && !self.ray_probe
+            && !self.loop_probe
+            && self.fault_tag.is_none()
+            && inst.name().starts_with("global_load_")
+            && matches!(*saddr, None | Some(Operand::Scalar { code: NULL, .. }))
+        {
+            let run = self.flat_load_run(b, i);
+            if run.len() > 1 {
+                return self.memory_load_run(b, &run);
+            }
+        }
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
             l.i32_of(v)
@@ -5084,13 +5292,60 @@ impl<'a> Lower<'a> {
             "dwordx4" => Ok(4),
             _ => Err(name),
         };
-        let bda_active =
-            host_direct_bda() && !self.ray_probe && !self.loop_probe && self.fault_tag.is_none();
+        let bda_active = host_direct_bda()
+            && !host_vkback()
+            && !self.ray_probe
+            && !self.loop_probe
+            && self.fault_tag.is_none();
+        let vkback_bda = host_vkback()
+            && host_direct_bda()
+            && !self.ray_probe
+            && !self.loop_probe
+            && self.fault_tag.is_none();
         if let Some(rest) = name.strip_prefix("global_load_") {
             let n = count(rest)?;
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if vkback_bda {
+                let outer = self.begin_guarded(guard);
+                let (in_card, va_lo, va_hi) = self.bda_address(lo, hi, n);
+                let zero = self.s.m.i32(0);
+                let head = self.cur;
+                let (fast_b, join_b) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(head, Term::CondBr(in_card, fast_b, join_b));
+
+                self.cur = fast_b;
+                let mask_val = self.s.m.i8((1u8 << n) - 1);
+                let bda_ret = self.s.op(
+                    fast_b,
+                    "radvBdaLoadU32x4",
+                    Attr::NoUnwind,
+                    self.s.t.cbuf_ret,
+                    super::OP_BDA_LOAD_U32X4,
+                    &[va_lo, va_hi, mask_val],
+                );
+                let fast_vals: Vec<V> = (0..n)
+                    .map(|k| self.s.m.extract(fast_b, bda_ret, u32::from(k)))
+                    .collect();
+                self.s.m.terminate(fast_b, Term::Br(join_b));
+
+                self.cur = join_b;
+                let pairs: Vec<(V, V)> = (0..usize::from(n))
+                    .map(|k| {
+                        let phi = self.s.m.phi(join_b, i32t);
+                        self.s
+                            .m
+                            .set_phi(phi, vec![(fast_vals[k], fast_b), (zero, head)]);
+                        (phi, iu)
+                    })
+                    .collect();
+                let final_vals = self.end_guarded(outer, &pairs);
+                for (k, v) in final_vals.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), v, guard);
+                }
+                return Ok(());
+            }
             if bda_active {
                 let outer = self.begin_guarded(guard);
                 let (page, number, start) = self.memory_dir_entry(lo, hi);
@@ -5183,6 +5438,33 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
+            if vkback_bda && !crate::spill::is_spilled(self.x.native) {
+                let outer = self.begin_guarded(guard);
+                let (in_card, va_lo, va_hi) = self.bda_address(lo, hi, n);
+                let head = self.cur;
+                let (fast_b, join_b) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(head, Term::CondBr(in_card, fast_b, join_b));
+
+                self.cur = fast_b;
+                let mask_val = self.s.m.i8((1u8 << n) - 1);
+                let mut bda_args = vec![va_lo, va_hi];
+                bda_args.extend(&vals);
+                bda_args.resize(2 + 4, iu);
+                bda_args.push(mask_val);
+                self.s.op(
+                    fast_b,
+                    "radvBdaStoreU32x4",
+                    Attr::NoUnwind,
+                    void,
+                    super::OP_BDA_STORE_U32X4,
+                    &bda_args,
+                );
+                self.s.m.terminate(fast_b, Term::Br(join_b));
+
+                self.cur = join_b;
+                self.end_guarded(outer, &[]);
+                return Ok(());
+            }
             if bda_active && !crate::spill::is_spilled(self.x.native) {
                 let outer = self.begin_guarded(guard);
                 let (page, number, start) = self.memory_dir_entry(lo, hi);
@@ -8115,6 +8397,9 @@ impl<'a> Lower<'a> {
     // ---- instructions ----
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        if self.flat_done.remove(&(b, i)) {
+            return Ok(());
+        }
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         let name = inst.name();
@@ -8423,7 +8708,9 @@ impl<'a> Lower<'a> {
         if crate::envs::var_os("VICTORY_WHY_DEAD").is_some() {
             eprintln!("WHY-DEAD assumed edge into join at {at:#x} (host block {qb}, IR block {b})");
         }
-        if !crate::envs::var_os("VICTORY_DEAD_MARKERS").is_some_and(|v| v == "1") {
+        if host_vkback()
+            || !crate::envs::var_os("VICTORY_DEAD_MARKERS").is_some_and(|v| v == "1")
+        {
             return;
         }
         let Some(to) = self.s.m.only_successor(qb) else {

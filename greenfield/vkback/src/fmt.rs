@@ -114,6 +114,49 @@ pub fn has_stencil(f: F) -> bool {
     matches!(f, F::D32_SFLOAT_S8_UINT | F::D16_UNORM_S8_UINT)
 }
 
+/// Whether `dxgi` is a typeless format whose view formats can cross integer/float/depth families.
+pub fn is_typeless(dxgi: u32) -> bool {
+    matches!(
+        dxgi,
+        1 | 5 | 9 | 15 | 19 | 21 | 22 | 23 | 27 | 33 | 39 | 44 | 46 | 48 | 53 | 60 | 79 | 82 | 94 | 119 | 120
+    )
+}
+
+/// Narrow view-format list for RDNA 3 (`VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` kills GFX11 DCC unless
+/// omitted or paired with `VkImageFormatListCreateInfo`):
+/// - `None`: keep unconstrained `MUTABLE_FORMAT` (depth or compressed/integer-cross typeless).
+/// - `Some(&[])`: omit `MUTABLE_FORMAT` completely (only the image's own format is needed).
+/// - `Some(list)`: keep `MUTABLE_FORMAT` with `list` as the explicit format list.
+pub fn dcc_format_list(dxgi: u32, fmt: F) -> Option<&'static [F]> {
+    if is_depth(fmt) {
+        return None;
+    }
+    if is_typeless(dxgi) {
+        return match dxgi {
+            1 => Some(&[F::R32G32B32A32_SFLOAT, F::R32G32B32A32_UINT, F::R32G32B32A32_SINT]),
+            9 => Some(&[F::R16G16B16A16_SFLOAT, F::R16G16B16A16_UNORM, F::R16G16B16A16_UINT, F::R16G16B16A16_SNORM, F::R16G16B16A16_SINT]),
+            15 => Some(&[F::R32G32_SFLOAT, F::R32G32_UINT, F::R32G32_SINT]),
+            23 => Some(&[F::A2B10G10R10_UNORM_PACK32, F::A2B10G10R10_UINT_PACK32]),
+            27 => Some(&[F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB, F::R8G8B8A8_UINT, F::R8G8B8A8_SNORM, F::R8G8B8A8_SINT]),
+            33 => Some(&[F::R16G16_SFLOAT, F::R16G16_UNORM, F::R16G16_UINT, F::R16G16_SNORM, F::R16G16_SINT]),
+            39 => Some(&[F::R32_SFLOAT, F::R32_UINT, F::R32_SINT]),
+            48 => Some(&[F::R8G8_UNORM, F::R8G8_UINT, F::R8G8_SNORM, F::R8G8_SINT]),
+            53 => Some(&[F::R16_SFLOAT, F::R16_UNORM, F::R16_UINT, F::R16_SNORM, F::R16_SINT]),
+            60 => Some(&[F::R8_UNORM, F::R8_UINT, F::R8_SNORM, F::R8_SINT]),
+            _ => None,
+        };
+    }
+    match fmt {
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB => Some(&[F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB]),
+        F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => Some(&[F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB]),
+        F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK => Some(&[F::BC1_RGBA_UNORM_BLOCK, F::BC1_RGBA_SRGB_BLOCK]),
+        F::BC2_UNORM_BLOCK | F::BC2_SRGB_BLOCK => Some(&[F::BC2_UNORM_BLOCK, F::BC2_SRGB_BLOCK]),
+        F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK => Some(&[F::BC3_UNORM_BLOCK, F::BC3_SRGB_BLOCK]),
+        F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => Some(&[F::BC7_UNORM_BLOCK, F::BC7_SRGB_BLOCK]),
+        _ => Some(&[]),
+    }
+}
+
 /// D3D12_BLEND to a Vulkan blend factor.
 pub fn blend_factor(b: u32) -> ash::vk::BlendFactor {
     use ash::vk::BlendFactor as B;

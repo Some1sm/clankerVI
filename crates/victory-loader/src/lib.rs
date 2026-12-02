@@ -45,6 +45,8 @@ mod thunks;
 mod tls;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub mod write_sites;
 
 pub use clzero::host_supports_clzero;
 #[cfg(windows)]
@@ -62,7 +64,9 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(windows)]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(windows)]
-pub use threads::{disable_thread_calls, set_before_thread_shutdown};
+pub use threads::{
+    before_end_process, before_threads_end, disable_thread_calls, set_before_thread_shutdown,
+};
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]

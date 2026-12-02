@@ -673,15 +673,26 @@ impl VulkanBackend {
 
     /// `desc_job`; `now`: run here even while collecting (its bytes are still collected, in order).
     pub(crate) fn run_job(&mut self, mut job: Job, now: bool) -> Located {
-        {
+        let buf_index = {
             let mut a = self.aside.borrow_mut();
-            if let Job::Buf(ref mut b) = job {
+            let idx = if let Job::Buf(ref mut b) = job {
                 b.null_mask = a.dirty.get(b.index);
                 a.dirty.mark(b.index, b.write_mask());
-            }
+                Some(b.index)
+            } else {
+                None
+            };
             if !now && a.collect(job) {
+                drop(a);
+                if let Some(i) = idx {
+                    self.mark_slot_non_null(i);
+                }
                 return Located::Yes;
             }
+            idx
+        };
+        if let Some(i) = buf_index {
+            self.mark_slot_non_null(i);
         }
         // The order rule's check (audit A0): a job run here while the helper still has a batch can
         // be overwritten by that batch's older bytes for the same slot. (A `now` job while

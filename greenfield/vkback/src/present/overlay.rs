@@ -33,6 +33,15 @@ const GLYPHS: &[(char, [u8; 7])] = &[
     ('p', [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10]),
     ('r', [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10]),
     ('s', [0x00, 0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E]),
+    ('F', [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10]),
+    ('P', [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10]),
+    ('S', [0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E]),
+    ('L', [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F]),
+    ('O', [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]),
+    ('W', [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11]),
+    ('%', [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13]),
+    (':', [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00]),
+    ('|', [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]),
 ];
 
 fn glyph(c: char) -> Option<&'static [u8; 7]> {
@@ -118,6 +127,43 @@ pub fn place(pw: u32, ph: u32, ew: u32, eh: u32) -> Option<(u32, u32)> {
     (pw + m <= ew && ph + m <= eh).then(|| (m, eh - m - ph))
 }
 
+/// Compact semi-transparent HUD text badge with no progress bar (premultiplied RGBA8).
+pub fn text_panel(text: &str, height: u32) -> (u32, u32, Vec<u32>) {
+    let s = scale(height);
+    let pad_x = 4 * s;
+    let pad_y = 3 * s;
+    let n = text.chars().count() as u32;
+    let text_w = (n * 6 * s).saturating_sub(s).max(1);
+    let (w, h) = (text_w + 2 * pad_x, 7 * s + 2 * pad_y);
+    const HUD_BG_A: u32 = 135;
+    const HUD_TEXT_A: u32 = 245;
+    let mut px = vec![HUD_BG_A << 24; (w * h) as usize];
+    for (k, c) in text.chars().enumerate() {
+        let Some(rows) = glyph(c) else { continue };
+        let x0 = pad_x + k as u32 * 6 * s;
+        for (r, bits) in rows.iter().enumerate() {
+            for col in 0..5 {
+                if bits & (0x10 >> col) != 0 {
+                    for dy in 0..s {
+                        for dx in 0..s {
+                            let idx = ((pad_y + r as u32 * s + dy) * w + x0 + col * s + dx) as usize;
+                            let alpha = HUD_TEXT_A + (255 - HUD_TEXT_A) * HUD_BG_A / 255;
+                            px[idx] = HUD_TEXT_A | (HUD_TEXT_A << 8) | (HUD_TEXT_A << 16) | (alpha << 24);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (w, h, px)
+}
+
+/// Top-left HUD placement in an `ew` x `eh` window, avoiding the bottom-left shader line.
+pub fn place_top_left(pw: u32, ph: u32, ew: u32, eh: u32) -> Option<(u32, u32)> {
+    let m = eh / 40;
+    (pw + m <= ew && ph + m <= eh).then_some((m, m))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -125,6 +171,12 @@ mod tests {
         for c in "Compiling shaders 0123456789/.".chars().filter(|c| *c != ' ') {
             assert!(super::glyph(c).is_some(), "no glyph for {c:?}");
         }
+        for c in "FPS 123.4 | 1% LOW 98.7 | 35.2ms".chars().filter(|c| *c != ' ') {
+            assert!(super::glyph(c).is_some(), "missing HUD glyph for {c:?}");
+        }
+        let (w, h, px) = super::text_panel("FPS 60.0 | 1% LOW 52.1 | 16.7ms", 1440);
+        assert!(w > 0 && h > 0 && px.len() == (w * h) as usize);
+        assert!(px.iter().any(|&p| (p & 0xFF) > 0));
     }
 
     #[test]

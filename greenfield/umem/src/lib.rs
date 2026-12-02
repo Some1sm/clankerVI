@@ -602,6 +602,7 @@ impl Memory {
                 let mut quad = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
                 let mut maxrec = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
                 let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+                let mut pipe_rob = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
                 let mut descbuf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
                 let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
                 let mut minlod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
@@ -629,6 +630,7 @@ impl Memory {
                 }
                 if has(ash::ext::descriptor_buffer::NAME) { exts.push(ash::ext::descriptor_buffer::NAME.as_ptr()); g2 = g2.push_next(&mut descbuf); }
                 if has(ash::ext::robustness2::NAME) { exts.push(ash::ext::robustness2::NAME.as_ptr()); g2 = g2.push_next(&mut rob2); }
+                if has(ash::ext::pipeline_robustness::NAME) { exts.push(ash::ext::pipeline_robustness::NAME.as_ptr()); g2 = g2.push_next(&mut pipe_rob); }
                 // Sized index buffer binds (vkCmdBindIndexBuffer2KHR), as vkd3d-proton requires it (device.c:2653):
                 // without a size an index view reads on to its buffer object's end (spans review #6).
                 if has(ash::khr::maintenance5::NAME) { exts.push(ash::khr::maintenance5::NAME.as_ptr()); g2 = g2.push_next(&mut m5); }
@@ -756,6 +758,18 @@ impl Memory {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
             unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
             f.depth_clip_enable == vk::TRUE
+        }
+    }
+
+    /// VK_EXT_pipeline_robustness enabled with its `pipelineRobustness` feature (full_features, offered and supported).
+    pub fn has_pipeline_robustness(&self) -> bool {
+        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::pipeline_robustness::NAME)));
+        offered && {
+            let mut f = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
+            f.pipeline_robustness == vk::TRUE
         }
     }
 

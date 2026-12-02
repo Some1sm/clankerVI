@@ -1005,7 +1005,7 @@ fn emit_program(
             mesh_stride,
         },
         shadow_mask::applies_to(c.bytes),
-        write_pages::applies_to(c.bytes),
+        !lower::host_vkback() && write_pages::applies_to(c.bytes),
         ray_probe::applies_to(c.bytes),
         sick::applies_to(c.bytes),
         early_depth,

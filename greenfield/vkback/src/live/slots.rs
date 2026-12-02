@@ -122,6 +122,21 @@ impl Live {
                     self.be.note("slot of a superseded placed texture read by a list with its old words (written again)", || format!("{:#x}", r.addr));
                 }
             }
+            if !tracing
+                && let Some(index) = known_index
+                && r.words[0] != frame::views::VIEW_TAG
+            {
+                self.be.slot_read_at_index(r.addr, index);
+                if self.be.is_slot_non_null(index) {
+                    self.be.clear_non_view_slot(index);
+                    written += 1;
+                }
+                if let Some(cached) = self.slot_cache.primary_slot_mut(index) {
+                    *cached = r.words;
+                }
+                not_view += 1;
+                continue;
+            }
             let resolved = self.table.resolve_ref(r.words);
             if let Some(t) = self.trace.as_mut() {
                 use std::io::Write;

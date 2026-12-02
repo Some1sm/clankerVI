@@ -188,6 +188,9 @@ struct Presenter {
     /// The line's pixels, read by the blend draw (rewritten only once `fence` says the last
     /// present is done).
     panel: Option<crate::dev::Buf>,
+    /// In-game FPS and 1% low HUD state and its pixel buffer.
+    fps_hud: line::FpsHud,
+    fps_panel: Option<crate::dev::Buf>,
     /// The overlay's blend draw for the swapchain of the moment (none: it could not be made; the
     /// held frame is shown without the line, said once on stderr).
     blend: Option<blend::Blend>,
@@ -269,6 +272,8 @@ impl Presenter {
                 held: None,
                 held_full: false,
                 panel: None,
+                fps_hud: line::FpsHud::new(),
+                fps_panel: None,
                 blend: None,
                 scale: match scale::Scale::new(d) {
                     Ok(s) => Some(s),
@@ -561,6 +566,7 @@ impl Presenter {
                     if let Some((text, done, total)) = line {
                         self.draw_line(d, cb, idx, dst, text, done, total)?;
                     }
+                    self.draw_fps(d, cb, idx, dst)?;
                 }
                 Source::Overlay { text, done, total } => {
                     d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[held_b], &[], &[to_dst]);
@@ -897,6 +903,10 @@ impl Drop for Presenter {
                 self.dev.destroy_command_pool(self.pool, None);
             }
             if let Some(b) = self.panel.take() {
+                self.dev.destroy_buffer(b.buf, None);
+                self.dev.free_memory(b.mem, None);
+            }
+            if let Some(b) = self.fps_panel.take() {
                 self.dev.destroy_buffer(b.buf, None);
                 self.dev.free_memory(b.mem, None);
             }

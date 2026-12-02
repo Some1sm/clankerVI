@@ -32,6 +32,8 @@ pub struct Dev {
     /// VK_KHR_present_id + VK_KHR_present_wait are enabled (umem's device): the presenter learns when each
     /// frame reached the display (`present::shown`, the display-interval trace).
     pub present_wait: bool,
+    /// VK_EXT_pipeline_robustness is enabled: compute pipelines over flat title memory may disable SSBO bounds checks.
+    pub pipeline_robustness: bool,
     /// The memory layer that owns the device (keeps it alive).
     pub keep: Option<std::sync::Arc<umem::Memory>>,
 }
@@ -74,6 +76,7 @@ impl Dev {
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut dbf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
             let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+            let mut pipe_rob = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
             let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
             let mut m5f = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
             let mut deriv = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
@@ -83,7 +86,11 @@ impl Dev {
             let has_pex = has_ext(&instance, phys, ash::khr::pipeline_executable_properties::NAME);
             let has_m5 = has_ext(&instance, phys, ash::khr::maintenance5::NAME);
             let has_deriv = has_ext(&instance, phys, umem::KHR_COMPUTE_SHADER_DERIVATIVES);
+            let has_pipe_rob = has_ext(&instance, phys, ash::ext::pipeline_robustness::NAME);
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2);
+            if has_pipe_rob {
+                f2 = f2.push_next(&mut pipe_rob);
+            }
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
             }
@@ -106,6 +113,9 @@ impl Dev {
             let prio = [1.0f32];
             let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
             let mut exts = vec![ash::ext::descriptor_buffer::NAME.as_ptr(), ash::ext::robustness2::NAME.as_ptr(), ash::ext::mesh_shader::NAME.as_ptr()];
+            if has_pipe_rob {
+                exts.push(ash::ext::pipeline_robustness::NAME.as_ptr());
+            }
             if has_m5 {
                 exts.push(ash::khr::maintenance5::NAME.as_ptr());
             }
@@ -128,7 +138,8 @@ impl Dev {
             let limits = props.limits;
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, keep: None })
+            let pipeline_robustness = has_pipe_rob && pipe_rob.pipeline_robustness == vk::TRUE;
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, pipeline_robustness, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, keep: None })
         }
     }
 
@@ -153,9 +164,10 @@ impl Dev {
             let conservative = m.has_conservative();
             let custom_border = m.has_custom_border_color();
             let present_wait = m.has_present_wait();
+            let pipeline_robustness = m.has_pipeline_robustness();
             crate::pipejob::DEPTH_CLIP_EXT.store(m.has_depth_clip_enable(), std::sync::atomic::Ordering::Relaxed);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, mesh_queries: m.has_mesh_queries(), keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, pipeline_robustness, mesh_queries: m.has_mesh_queries(), keep: Some(m) })
         }
     }
 

@@ -385,7 +385,9 @@ impl VulkanBackend {
         self.frame_no += 1;
         if self.live {
             self.let_go_idle();
-            self.source_sweep();
+            if self.frame_no % 8 == 0 {
+                self.source_sweep();
+            }
         }
         self.collect_made(Duration::ZERO);
         if self.live {

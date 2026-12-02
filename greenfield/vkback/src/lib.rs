@@ -376,6 +376,8 @@ pub struct VulkanBackend {
     exact_buf: Option<Buf>,
     /// Packed per-slot flags (`slotcache::FLAG_*`): read hooks, buffer stride entry, shown image, pending retry.
     pub(crate) slot_flags: crate::slotcache::SlotFlags,
+    /// One bit per slot: whether a non-null resource descriptor was written (cleared by `write_null_slot_with_stride`).
+    slot_non_null: Vec<u64>,
     /// A slot whose zero stride entries `slot_reset` owes until its write ends (`write_slot`).
     stride_owed: Option<u32>,
     /// Copies of unordered views to write back after the op (device addresses of the copy, of its
@@ -622,6 +624,8 @@ pub struct VulkanBackend {
     wrote_after_pro: bool,
     /// Stages and write accesses of work recorded since the last barrier.
     since: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    /// Destination stage/access scope accumulated from title barrier groups until `barrier_since`.
+    pending_dst: (vk::PipelineStageFlags2, vk::AccessFlags2),
     /// Ops recorded in the current epoch body.
     body_ops: u32,
     pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D)>,
@@ -777,6 +781,7 @@ impl VulkanBackend {
                 exact: exact::Homes::default(),
                 exact_buf: None,
                 slot_flags: crate::slotcache::SlotFlags::new(SLOT_STRIDES_COUNT),
+                slot_non_null: vec![0u64; (SLOT_STRIDES_COUNT as usize).div_ceil(64)],
                 stride_owed: None,
                 exact_back: Vec::new(),
                 exact_backs: 0,
@@ -922,6 +927,7 @@ impl VulkanBackend {
                 clamp_pro: None,
                 wrote_after_pro: false,
                 since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+                pending_dst: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
                 body_ops: 0,
                 clear_convert: true,
                 pass_open: None,
@@ -1075,6 +1081,32 @@ impl VulkanBackend {
         self.pending.push(PendingWrite { buf, off, data, len: bytes.len() as u8 });
     }
 
+    #[inline]
+    pub(crate) fn is_slot_non_null(&self, index: u32) -> bool {
+        let i = index as usize;
+        let word = i >> 6;
+        match self.slot_non_null.get(word) {
+            Some(&w) => ((w >> (i & 63)) & 1) != 0,
+            None => true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_slot_non_null(&mut self, index: u32) {
+        let i = index as usize;
+        if let Some(w) = self.slot_non_null.get_mut(i >> 6) {
+            *w |= 1u64 << (i & 63);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_slot_non_null(&mut self, index: u32) {
+        let i = index as usize;
+        if let Some(w) = self.slot_non_null.get_mut(i >> 6) {
+            *w &= !(1u64 << (i & 63));
+        }
+    }
+
     fn queue_desc(&mut self, binding: u32, index: u32, blob: &[u8]) {
         // Past the binding's slots the bytes would land in the next binding or past the buffer:
         // not written, counted (desccheck.rs).
@@ -1082,6 +1114,7 @@ impl VulkanBackend {
             return;
         }
         self.aside_mark_desc(binding, index);
+        self.mark_slot_non_null(index);
         let (off, buf) = (self.desc_off(binding, index), self.dbuf0.buf);
         self.queue_write_raw(buf, off, blob);
     }
@@ -2340,9 +2373,13 @@ impl VulkanBackend {
             }
             pipejob::Gfx { g, vbinds, vattrs }
         });
+        let no_robust_ssbo = info.graphics.is_none()
+            && self.d.pipeline_robustness
+            && !crate::envc!("VKB_RT_NOROBUST").is_ok_and(|v| v == "0")
+            && trs.iter().any(|t| t.user_words.iter().any(|u| u.root == 6 + 0x100));
         let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
         self.making_n += 1;
-        let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx };
+        let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx, no_robust_ssbo };
         if self.live {
             // Live: made by the workers; a draw waits for it (`wait_made`, no drops).
             if self.workers.is_none() {
@@ -2597,6 +2634,19 @@ impl VulkanBackend {
                     }
                     0x103 => 0,
                     0x106 => self.threads_x,
+                    0x108 => {
+                        if let Some((_, da)) = self.tm.as_ref().and_then(|t| t.m.title_window()) {
+                            match u.dword {
+                                0 => (da >> 8) as u32,
+                                1 => ((da >> 40) & 0xff) as u32,
+                                2 => 0,
+                                3 => 1u32 << (umem::TITLE_ADDRESS_BITS - 6),
+                                _ => 0,
+                            }
+                        } else {
+                            0
+                        }
+                    }
                     k @ (0x104 | 0x105) => {
                         let set = self.rec.root_view(stage, u.slot);
                         let a = set.unwrap_or(0);
@@ -2726,7 +2776,8 @@ impl VulkanBackend {
                 has_stencil = self.images.get(&t.resource).is_some_and(|i| fmt::has_stencil(i.fmt));
             }
         }
-        let (vp, sc) = viewport::rects(&self.rec.viewports, &self.rec.scissors, ext);
+        let (vp, n_vp, sc, n_sc) = viewport::rects_stack(&self.rec.viewports, &self.rec.scissors, ext);
+        let (vp, sc) = (&vp[..n_vp], &sc[..n_sc]);
         let topo = pipestate::topology(self.rec.topology);
         if crate::envc!("VKB_TRACE").is_ok() {
             eprintln!("[draw state] viewport {vp:?} scissor {sc:?} ext {ext:?} topo {}", self.rec.topology);
@@ -2809,7 +2860,7 @@ impl VulkanBackend {
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
             self.pstate.pipeline = id;
-            self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, &vp, &sc, &mut self.pstate);
+            self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, vp, sc, &mut self.pstate);
             // Before the vertex binds: a pipeline without dynamic strides in between took them (a mesh
             // draw binds no vertex buffers and counts as one).
             let vb_slots = self.built[&id].vb_slots;
@@ -3395,16 +3446,37 @@ impl Backend for VulkanBackend {
         self.sync_stats.title_barriers += 1; self.tlcap_barrier(b);
         if needed {
             self.need_barrier = true;
+            let fd = sync::fallback_dst();
+            self.pending_dst.0 |= fd.0;
+            self.pending_dst.1 |= fd.1;
         } else {
             self.sync_stats.title_barriers_skipped += 1;
         }
     }
     fn barrier_groups(&mut self, g: &[frame::d3d::BarrierGroup]) {
-        self.need_barrier = true; self.tlcap_groups(g);
+        self.tlcap_groups(g);
         self.sync_stats.title_barriers += 1;
+        if sync::narrow_barriers_on() {
+            match sync::d3d_barrier_group_dst(g) {
+                Some((ds, da)) => {
+                    self.pending_dst.0 |= ds;
+                    self.pending_dst.1 |= da;
+                    self.need_barrier = true;
+                }
+                None => {
+                    self.sync_stats.title_barriers_skipped += 1;
+                }
+            }
+        } else {
+            self.need_barrier = true;
+        }
     }
     fn sync(&mut self, _a: u32, _b: u32, _c: u64, _d: u64) {
-        self.need_barrier = true; self.tlcap_groups(&[]);
+        self.need_barrier = true;
+        let fd = sync::fallback_dst();
+        self.pending_dst.0 |= fd.0;
+        self.pending_dst.1 |= fd.1;
+        self.tlcap_groups(&[]);
         self.sync_stats.title_syncs += 1;
     }
     fn write_view(&mut self, v: &SlotView) {

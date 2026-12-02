@@ -12,6 +12,7 @@
 #   --fsr                Enable PC AMD FidelityFX upscaler (VICTORY_UPSCALER=7)
 #   --fg                 Enable AMD FidelityFX frame generation (implies --fsr)
 #   --safe               Disable aggressive async/stand-in overrides for debugging
+#   --vkback             Use native Vulkan backend (target/vkback/victory-vkback.exe + libvkback_unix.so)
 #   --raytracing         Enable ray-traced indirect light (VICTORY_BVH_BUILDER=1, VKD3D_CONFIG+=dxr)
 #   --build diag|release Which victory.exe build to run (default: release if present, else diag)
 #   --console x|s        Console profile: series-x (default) or series-s
@@ -28,6 +29,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 XMEM_DIR="${VICTORY_XMEM_DIR:-$HOME/.cache/victory-xmem}"
 EXE=""
 SAFE=0
+VKBACK=0
 RAYTRACING=0
 FSR=0
 FG=0
@@ -62,6 +64,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --safe)
             SAFE=1
+            shift
+            ;;
+        --vkback)
+            VKBACK=1
             shift
             ;;
         --raytracing)
@@ -173,10 +179,18 @@ if [[ -z "$BUILD" ]]; then
         BUILD="diag"
     fi
 fi
-VICTORY_EXE="$ROOT/target/$BUILD/victory.exe"
-if [[ ! -f "$VICTORY_EXE" ]]; then
-    echo "error: $VICTORY_EXE not found. Build it first with: ./scripts/build-proton.sh --profile $BUILD" >&2
-    exit 1
+if (( VKBACK == 1 )); then
+    VICTORY_EXE="$ROOT/target/vkback/victory-vkback.exe"
+    if [[ ! -f "$VICTORY_EXE" ]]; then
+        echo "error: $VICTORY_EXE not found. Build it first with: nix-shell --run './scripts/build-vkback.sh'" >&2
+        exit 1
+    fi
+else
+    VICTORY_EXE="$ROOT/target/$BUILD/victory.exe"
+    if [[ ! -f "$VICTORY_EXE" ]]; then
+        echo "error: $VICTORY_EXE not found. Build it first with: ./scripts/build-proton.sh --profile $BUILD" >&2
+        exit 1
+    fi
 fi
 
 PROTON="$(detect_proton || true)"
@@ -219,7 +233,27 @@ fi
 
 export VKD3D_SHADER_MODEL="${VKD3D_SHADER_MODEL:-6_6}"
 export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-12G}"
-export RADV_PERFTEST="${RADV_PERFTEST-nosam}"
+if (( VKBACK == 1 )); then
+    export VICTORY_UMEM_SO="$ROOT/target/vkback/libvkback_unix.so"
+    export VKB_TRANSLATE_DIR="$ROOT/target/vkback/translate-dir"
+    export VKB_DXIL_PROBE="$ROOT/target/vkback/dxil-probe"
+    export VICTORY_SHADER_LOOP_LIMIT="${VICTORY_SHADER_LOOP_LIMIT:-4096}"
+    export VICTORY_PORT_DESCRIPTORS="${VICTORY_PORT_DESCRIPTORS:-1}"
+    export VICTORY_PORT_DESCRIPTORS_CHECK="${VICTORY_PORT_DESCRIPTORS_CHECK:-4}"
+    export VICTORY_PORT_DESCRIPTORS_EVERY="${VICTORY_PORT_DESCRIPTORS_EVERY:-16}"
+    export VKB_REC_THREADS="${VKB_REC_THREADS:-8}"
+    export VKB_REFRESH_MS="${VKB_REFRESH_MS:-0.25}"
+    export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-immediate}"
+    export VKB_LIVE_DIR="${VKB_LIVE_DIR:-$XMEM_DIR/vkback-live}"
+    export VKB_LIVE_LOG="${VKB_LIVE_LOG:-$VKB_LIVE_DIR/vk.log}"
+    mkdir -p "$VKB_LIVE_DIR"
+else
+    export RADV_PERFTEST="${RADV_PERFT-cswave32,pswave32,gewave32}"
+    export VICTORY_WARM_SKIP="${VICTORY_WARM_SKIP:-1}"
+    export VICTORY_SKIP_MEM_FAULTS="${VICTORY_SKIP_MEM_FAULTS:-1}"
+    export VICTORY_DIRECT_RECORD_SLOT="${VICTORY_DIRECT_RECORD_SLOT:-1}"
+    export VICTORY_SKIP_BUFFER_BOUNDS="${VICTORY_SKIP_BUFFER_BOUNDS:-1}"
+fi
 export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
 
 # Valhalla-xmem defaults (mouse look, stats panel, frame pacing, unified pad).
@@ -244,28 +278,34 @@ fi
 if (( RAYTRACING == 1 )); then
     export VICTORY_BVH_BUILDER=1
     export VICTORY_BVH_IN_PLACE="${VICTORY_BVH_IN_PLACE:-1}"
+    export VICTORY_HW_BVH="${VICTORY_HW_BVH:-1}"
     export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}dxr"
 fi
 
 if (( FSR == 1 )); then
-    FFX_DIR="$XMEM_DIR/dlls/fidelityfx"
-    if [[ ! -f "$FFX_DIR/amd_fidelityfx_upscaler_dx12.dll" ]]; then
-        echo "WARNING: $FFX_DIR/amd_fidelityfx_upscaler_dx12.dll not found; FidelityFX upscaler may fall back." >&2
-    fi
-    export VICTORY_FIDELITYFX_DIR="${VICTORY_FIDELITYFX_DIR:-$(to_win_path "$FFX_DIR")}"
-    export VICTORY_UPSCALER="${VICTORY_UPSCALER:-7}"
-    export VICTORY_FSR_VERSION="${VICTORY_FSR_VERSION:-3.1}"
-    export VICTORY_FFX_SCALE="${VICTORY_FFX_SCALE:-0.6667}"
-    if [[ -f "$XMEM_DIR/dlls/fsr4/amdxc64.dll" && -f "$XMEM_DIR/dlls/fsr4/amdxcffx64.dll" ]]; then
-        if [[ "${VICTORY_FSR_VERSION}" == 3* ]]; then
-            export FSR4_UPGRADE="${FSR4_UPGRADE:-0}"
-        else
-            export FSR4_UPGRADE="${FSR4_UPGRADE:-1}"
+    if (( VKBACK == 1 )); then
+        export VICTORY_UPSCALER="${VICTORY_UPSCALER:-6}"
+        export VICTORY_RENDER_SCALE="${VICTORY_RENDER_SCALE:-0.6667}"
+    else
+        FFX_DIR="$XMEM_DIR/dlls/fidelityfx"
+        if [[ ! -f "$FFX_DIR/amd_fidelityfx_upscaler_dx12.dll" ]]; then
+            echo "WARNING: $FFX_DIR/amd_fidelityfx_upscaler_dx12.dll not found; FidelityFX upscaler may fall back." >&2
         fi
-    fi
-    if (( FG == 1 )); then
-        export VICTORY_FIDELITYFX_FRAMEGEN=1
-        export VICTORY_FG_SYNC="${VICTORY_FG_SYNC:-0}"
+        export VICTORY_FIDELITYFX_DIR="${VICTORY_FIDELITYFX_DIR:-$(to_win_path "$FFX_DIR")}"
+        export VICTORY_UPSCALER="${VICTORY_UPSCALER:-7}"
+        export VICTORY_FSR_VERSION="${VICTORY_FSR_VERSION:-3.1}"
+        export VICTORY_FFX_SCALE="${VICTORY_FFX_SCALE:-0.50}"
+        if [[ -f "$XMEM_DIR/dlls/fsr4/amdxc64.dll" && -f "$XMEM_DIR/dlls/fsr4/amdxcffx64.dll" ]]; then
+            if [[ "${VICTORY_FSR_VERSION}" == 3* ]]; then
+                export FSR4_UPGRADE="${FSR4_UPGRADE:-0}"
+            else
+                export FSR4_UPGRADE="${FSR4_UPGRADE:-1}"
+            fi
+        fi
+        if (( FG == 1 )); then
+            export VICTORY_FIDELITYFX_FRAMEGEN=1
+            export VICTORY_FG_SYNC="${VICTORY_FG_SYNC:-0}"
+        fi
     fi
 fi
 

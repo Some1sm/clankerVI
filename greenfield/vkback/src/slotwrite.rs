@@ -159,6 +159,12 @@ impl VulkanBackend {
         self.write_slot_uncounted_at(addr, None, words, resolved);
     }
 
+    /// Resets and nulls a primary-heap slot that no longer holds a view, without emitting a per-write note.
+    pub(crate) fn clear_non_view_slot(&mut self, index: u32) {
+        self.slot_reset(index);
+        self.write_null_slot(index);
+    }
+
     pub(crate) fn write_slot_uncounted_at(&mut self, addr: u64, known_index: Option<u32>, words: [u32; 3], resolved: ResolvedRef<'_>) {
         if crate::tlcap::on() {
             crate::tlcap::write_start(addr, &resolved);
@@ -168,19 +174,23 @@ impl VulkanBackend {
         }
         let mut body = || -> Exit {
         let ResolvedRef::View(view) = resolved else {
-            self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
             // As D3D12: a slot that names no view (any more) reads as null, not as the view it
             // held before.
             if matches!(resolved, ResolvedRef::NotAView(_) | ResolvedRef::Stale)
                 && let Some(index) = known_index.or_else(|| self.slot_index(addr))
             {
-                // What a view write resets first (below), so the slot is null in every part:
-                // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
-                // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
-                // left the slot's twin and stride entries, so a nulled slot that had shown a
-                // depth texture's twin still marked the twin written at every read.
-                self.slot_reset(index);
-                self.write_null_slot(index);
+                if self.is_slot_non_null(index) {
+                    self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                    // What a view write resets first (below), so the slot is null in every part:
+                    // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
+                    // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
+                    // left the slot's twin and stride entries, so a nulled slot that had shown a
+                    // depth texture's twin still marked the twin written at every read.
+                    self.slot_reset(index);
+                    self.write_null_slot(index);
+                }
+            } else {
+                self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
             }
             return Exit::Final("the words resolve to no view; live caches words that are no view (the tag) and tries table misses again (live/slots.rs)");
         };
@@ -237,7 +247,9 @@ impl VulkanBackend {
         // What the slot showed before this write (`supersede_placed`, the idle sweep, twins). A view
         // that cannot be made below reads as null, not as the slot's previous view, as victory-gpu's
         // `HostHeap::make_at` (descriptor/host.rs: `if kept.is_none() { null_for(view, ..) }`).
-        self.slot_reset(index);
+        if self.is_slot_non_null(index) {
+            self.slot_reset(index);
+        }
         self.slot_writes.0 += 1;
         // Replay statistics only: a set of every slot ever written was a cache miss per write live.
         if !self.live && !self.written.insert(index) {
@@ -704,6 +716,7 @@ impl VulkanBackend {
     /// Like [`VulkanBackend::write_null_slot`], fusing either an explicit `stride_entry` update or
     /// any `stride_owed` zeroing into the same descriptor job.
     pub(crate) fn write_null_slot_with_stride(&mut self, index: u32, mut stride_entry: Option<u32>) {
+        self.clear_slot_non_null(index);
         let oob = u64::from(index) >= SLOT_STRIDES_COUNT;
         if self.slot_flags.has(index, slotcache::FLAG_IMAGE) || oob {
             self.show_image(index, None);

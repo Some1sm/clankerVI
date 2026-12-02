@@ -751,36 +751,34 @@ impl<'a> Lower<'a> {
         let count_nodes = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 3);
 
         let c = self.cur;
-        let i64t = self.s.m.int(64);
-        let i32t = self.s.t.i32;
 
-        // Compute `node_index = addr64 >> 6` and check `start_node <= node_index < start_node + count_nodes`.
-        let addr64 = self.join64(low, high);
-        let k6_64 = self.s.m.int_const(i64t, 6);
-        let k3_64 = self.s.m.int_const(i64t, 3);
-        let k32_64 = self.s.m.int_const(i64t, 32);
-        let node_index = self.s.m.bin(c, Bin::LShr, addr64, k6_64);
-        let start64 = self.s.m.cast(c, Cast::ZExt, start_node, i64t);
-        let count64 = self.s.m.cast(c, Cast::ZExt, count_nodes, i64t);
-        let rel_node = self.s.m.bin(c, Bin::Sub, node_index, start64);
-        let ge_start = self.s.m.cmp(c, pred::IUGE, node_index, start64);
-        let lt_count = self.s.m.cmp(c, pred::IULT, rel_node, count64);
-        let in_range = self.s.m.bin(c, Bin::And, ge_start, lt_count);
-
+        // Compute `node_index = addr64 >> 6` and check `start_node <= node_index < start_node + count_nodes`
+        // purely in 32-bit math (unified-memory node indices occupy < 256 GiB, i.e. `high < 64`).
+        let k3 = self.s.m.i32(3);
         let k4 = self.s.m.i32(4);
         let k6 = self.s.m.i32(6);
         let k7 = self.s.m.i32(7);
+        let k26 = self.s.m.i32(26);
+        let k29 = self.s.m.i32(29);
+        let k64 = self.s.m.i32(64);
+        let high_ok = self.s.m.cmp(c, pred::IULT, high, k64);
+        let hi_part = self.s.m.bin(c, Bin::Shl, high, k26);
+        let lo_part = self.s.m.bin(c, Bin::LShr, low, k6);
+        let node_index = self.s.m.bin(c, Bin::Or, hi_part, lo_part);
+        let rel_node = self.s.m.bin(c, Bin::Sub, node_index, start_node);
+        let ge_start = self.s.m.cmp(c, pred::IUGE, node_index, start_node);
+        let lt_count = self.s.m.cmp(c, pred::IULT, rel_node, count_nodes);
+        let in_start = self.s.m.bin(c, Bin::And, high_ok, ge_start);
+        let in_range = self.s.m.bin(c, Bin::And, in_start, lt_count);
+
         let kind = self.s.m.bin(c, Bin::And, pointer, k7);
         let is_node = self.s.m.cmp(c, pred::IULT, kind, k6);
         let in_card = self.s.m.bin(c, Bin::And, in_range, is_node);
 
-        // Compute `rel_ptr = (rel_node << 3) | zext(kind)`.
-        let shifted = self.s.m.bin(c, Bin::Shl, rel_node, k3_64);
-        let kind64 = self.s.m.cast(c, Cast::ZExt, kind, i64t);
-        let rel_ptr = self.s.m.bin(c, Bin::Or, shifted, kind64);
-        let ptr_lo = self.s.m.cast(c, Cast::Trunc, rel_ptr, i32t);
-        let ptr_hi64 = self.s.m.bin(c, Bin::LShr, rel_ptr, k32_64);
-        let ptr_hi = self.s.m.cast(c, Cast::Trunc, ptr_hi64, i32t);
+        // Compute `rel_ptr = (rel_node << 3) | kind` in 32-bit splits.
+        let shifted = self.s.m.bin(c, Bin::Shl, rel_node, k3);
+        let ptr_lo = self.s.m.bin(c, Bin::Or, shifted, kind);
+        let ptr_hi = self.s.m.bin(c, Bin::LShr, rel_node, k29);
 
         let desc_w0 = card_lo;
         let desc_w1 = if sort {

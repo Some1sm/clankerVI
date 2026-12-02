@@ -1946,6 +1946,17 @@ impl<'a> Lower<'a> {
         if let Some(&slot) = self.record_slots.get(&key) {
             return slot;
         }
+        if direct_record_slot() {
+            let [tag, _, _, word3] = self.record_load(locator);
+            let c = self.cur;
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (slots, expected, zero) = (k(self, RECORD_SLOTS), k(self, RECORD_TAG), k(self, 0));
+            let slot = self.s.m.bin(c, Bin::And, word3, slots);
+            let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+            let slot = self.s.m.select(c, valid, slot, zero);
+            self.record_slots.insert(key, slot);
+            return slot;
+        }
         let [tag, first, second, _] = self.record_load(locator);
         let places = self.records_places_handle();
         let c = self.cur;
@@ -2010,9 +2021,14 @@ impl<'a> Lower<'a> {
                         .s
                         .heap_handle_at(c, twin, false, nonuniform, props, true));
                 }
-                Ok(self
-                    .s
-                    .heap_handle_at(c, slot, false, nonuniform, props, false))
+                Ok(self.s.heap_handle_at(
+                    c,
+                    slot,
+                    false,
+                    nonuniform,
+                    props,
+                    direct_record_slot(),
+                ))
             }
         }
     }
@@ -2023,7 +2039,7 @@ impl<'a> Lower<'a> {
         h
     }
 
-    fn address_view(&mut self, lo: V, hi: V, nonuniform: bool, access: u32) -> (V, V) {
+    pub(super) fn address_view(&mut self, lo: V, hi: V, nonuniform: bool, access: u32) -> (V, V) {
         use super::shader::{RECORDS_CHUNKS, RECORDS_SPACE};
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -2076,6 +2092,9 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let at = self.s.m.bin(c, Bin::Add, base, off);
+        if skip_buffer_bounds() {
+            return at;
+        }
         let Some(len) = len else {
             return at;
         };
@@ -8102,14 +8121,14 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
-                } else if self.shadow_exits && self.x.p.blocks[b].offset == shadow_mask::LIGHT_EXIT
+                } else if self.shadow_exits
+                    && self.x.p.blocks[b].offset == shadow_mask::LIGHT_EXIT
+                    && let Some(&(count, _)) = self.counters.get(match &self.x.st.exits[if self.x.p.blocks[taken].offset == shadow_mask::LIGHT_LATCH { taken } else { not_taken }] {
+                        LaneExit::Jump(header) => header,
+                        _ => unreachable!(),
+                    })
                 {
                     let latch_is_taken = self.x.p.blocks[taken].offset == shadow_mask::LIGHT_LATCH;
-                    let latch = if latch_is_taken { taken } else { not_taken };
-                    let LaneExit::Jump(header) = self.x.st.exits[latch] else {
-                        unreachable!()
-                    };
-                    let count = self.counters[&header].0;
                     let last = self.s.m.i32(self.iteration_limit() - 1);
                     let (compare, op) = if latch_is_taken {
                         (pred::IULT, Bin::And)

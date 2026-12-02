@@ -79,10 +79,22 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 
 static BEFORE_THREAD_SHUTDOWN: OnceLock<fn()> = OnceLock::new();
+static BEFORE_END: OnceLock<fn()> = OnceLock::new();
+static BEFORE_END_PROCESS: OnceLock<fn()> = OnceLock::new();
 
 /// Runs the title runner's final save while worker threads can still release locks.
 pub fn set_before_thread_shutdown(save: fn()) {
     let _ = BEFORE_THREAD_SHUTDOWN.set(save);
+}
+
+/// Runs `f` in the loader's `end_process`, after the detach deadline, before process termination.
+pub fn before_end_process(f: fn()) {
+    let _ = BEFORE_END_PROCESS.set(f);
+}
+
+/// Runs `f` at process exit before other threads are ended (used by `unixgate`).
+pub fn before_threads_end(f: fn()) {
+    let _ = BEFORE_END.set(f);
 }
 
 /// Process exit (the CRT's `exit`, which titles call), in `ExitProcess`'s
@@ -139,6 +151,9 @@ extern "C" fn detach_all() {
     if let Some(save) = BEFORE_THREAD_SHUTDOWN.get() {
         save();
     }
+    if let Some(f) = BEFORE_END.get() {
+        f();
+    }
     end_other_threads(&[watchdog]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
@@ -156,6 +171,9 @@ extern "C" fn detach_all() {
 /// Ends this process when the title images do not detach in time. It does
 /// not use the heap or any lock: a thread that ended can hold them.
 fn end_process() {
+    if let Some(f) = BEFORE_END_PROCESS.get() {
+        f();
+    }
     // SAFETY: ends this process, which is exiting anyway.
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(

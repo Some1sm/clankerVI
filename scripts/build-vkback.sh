@@ -34,6 +34,11 @@ echo "==> Building translate-dir & rect-gs"
 CARGO_TARGET_DIR="$BASE_TARGET/vt-greenfield-translate" \
     cargo build --manifest-path "$ROOT/greenfield/vkback/translate/Cargo.toml" --release --bins
 
+echo "==> Building victory-vkback.exe (x86_64-pc-windows-msvc, release)"
+CARGO_TARGET_DIR="$BASE_TARGET/vt-pe" \
+    cargo xwin build --manifest-path "$ROOT/greenfield/pe/Cargo.toml" --release --target x86_64-pc-windows-msvc -p victory
+
+install -m 755 "$BASE_TARGET/vt-pe/x86_64-pc-windows-msvc/release/victory.exe" "$OUT/victory-vkback.exe"
 install -m 755 "$BASE_TARGET/vt-greenfield-wine/release/libvkback_unix.so" "$OUT/libvkback_unix.so"
 install -m 755 "$BASE_TARGET/vt-greenfield/release/vk-store" "$OUT/vk-store"
 install -m 755 "$BASE_TARGET/vt-greenfield-translate/release/translate-dir" "$OUT/translate-dir"

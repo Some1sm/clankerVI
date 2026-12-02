@@ -30,6 +30,8 @@ pub struct Job {
     pub stages: Vec<(vk::ShaderStageFlags, Code, Option<crate::shader::Waves>)>,
     pub layout: vk::PipelineLayout,
     pub gfx: Option<Gfx>,
+    /// Disable SSBO robustness (`VK_EXT_pipeline_robustness`) for flat-window RT compute shaders.
+    pub no_robust_ssbo: bool,
 }
 
 /// Pipelines made whose shaders use fragment shader interlock, and those whose alpha to coverage
@@ -216,7 +218,13 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
         let r = match &job.gfx {
             Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses),
             None => {
-                let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stage(sci[0]).layout(job.layout);
+                let mut rob = job.no_robust_ssbo.then(|| {
+                    vk::PipelineRobustnessCreateInfoEXT::default().storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+                });
+                let mut ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stage(sci[0]).layout(job.layout);
+                if let Some(rob) = rob.as_mut() {
+                    ci = ci.push_next(rob);
+                }
                 dev.create_compute_pipelines(cache, &[ci], None).map(|p| p[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
             }
         };

@@ -4,6 +4,181 @@
 
 use crate::{VulkanBackend, STAGE_SIZE};
 use ash::vk;
+use frame::d3d::{BarrierGroup, GroupBarrier};
+
+/// Whether D3D12 enhanced barriers narrow `barrier_since`'s destination stage/access masks (`VKB_NARROW_BARRIERS=0`: legacy ALL_COMMANDS).
+pub(crate) fn narrow_barriers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VKB_NARROW_BARRIERS").is_none_or(|v| v != "0"))
+}
+
+#[inline]
+pub(crate) fn fallback_dst() -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    (
+        vk::PipelineStageFlags2::ALL_COMMANDS,
+        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+    )
+}
+
+fn map_d3d_sync(sync: u32) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    const ALL: u32 = 0x1;
+    const DRAW: u32 = 0x2;
+    const INDEX_INPUT: u32 = 0x4;
+    const VERTEX_SHADING: u32 = 0x8;
+    const PIXEL_SHADING: u32 = 0x10;
+    const DEPTH_STENCIL: u32 = 0x20;
+    const RENDER_TARGET: u32 = 0x40;
+    const COMPUTE_SHADING: u32 = 0x80;
+    const RAYTRACING: u32 = 0x100;
+    const COPY: u32 = 0x200;
+    const RESOLVE: u32 = 0x400;
+    const EXECUTE_INDIRECT: u32 = 0x800;
+    const ALL_SHADING: u32 = 0x2000;
+    const NON_PIXEL_SHADING: u32 = 0x4000;
+    const CLEAR_UAV: u32 = 0x10000;
+    const AS: u32 = 0x400000 | 0x800000;
+    let known = ALL
+        | DRAW
+        | INDEX_INPUT
+        | VERTEX_SHADING
+        | PIXEL_SHADING
+        | DEPTH_STENCIL
+        | RENDER_TARGET
+        | COMPUTE_SHADING
+        | RAYTRACING
+        | COPY
+        | RESOLVE
+        | EXECUTE_INDIRECT
+        | ALL_SHADING
+        | NON_PIXEL_SHADING
+        | CLEAR_UAV
+        | AS;
+    if sync & ALL != 0 || (sync & !known) != 0 {
+        return S::ALL_COMMANDS;
+    }
+    let mut out = S::NONE;
+    if sync & DRAW != 0 {
+        out |= S::ALL_GRAPHICS;
+    }
+    if sync & INDEX_INPUT != 0 {
+        out |= S::INDEX_INPUT;
+    }
+    if sync & VERTEX_SHADING != 0 {
+        out |= S::VERTEX_SHADER | S::TASK_SHADER_EXT | S::MESH_SHADER_EXT;
+    }
+    if sync & PIXEL_SHADING != 0 {
+        out |= S::FRAGMENT_SHADER;
+    }
+    if sync & DEPTH_STENCIL != 0 {
+        out |= S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+    }
+    if sync & RENDER_TARGET != 0 {
+        out |= S::COLOR_ATTACHMENT_OUTPUT;
+    }
+    if sync & (COMPUTE_SHADING | RAYTRACING) != 0 {
+        out |= S::COMPUTE_SHADER;
+    }
+    if sync & (COPY | RESOLVE) != 0 {
+        out |= S::ALL_TRANSFER;
+    }
+    if sync & EXECUTE_INDIRECT != 0 {
+        out |= S::DRAW_INDIRECT;
+    }
+    if sync & ALL_SHADING != 0 {
+        out |= S::ALL_GRAPHICS | S::COMPUTE_SHADER;
+    }
+    if sync & NON_PIXEL_SHADING != 0 {
+        out |= S::VERTEX_SHADER | S::TASK_SHADER_EXT | S::MESH_SHADER_EXT | S::COMPUTE_SHADER;
+    }
+    if sync & (CLEAR_UAV | AS) != 0 {
+        out |= S::COMPUTE_SHADER | S::ALL_TRANSFER;
+    }
+    out
+}
+
+fn map_d3d_access(access: u32) -> vk::AccessFlags2 {
+    use vk::AccessFlags2 as A;
+    if access == 0 {
+        return A::MEMORY_READ | A::MEMORY_WRITE;
+    }
+    if access == 0x8000_0000 {
+        return A::NONE;
+    }
+    const KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x400000 | 0x800000;
+    if (access & !KNOWN) != 0 {
+        return A::MEMORY_READ | A::MEMORY_WRITE;
+    }
+    let mut out = A::NONE;
+    if access & 0x1 != 0 {
+        out |= A::VERTEX_ATTRIBUTE_READ;
+    }
+    if access & 0x2 != 0 {
+        out |= A::UNIFORM_READ;
+    }
+    if access & 0x4 != 0 {
+        out |= A::INDEX_READ;
+    }
+    if access & 0x8 != 0 {
+        out |= A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE;
+    }
+    if access & 0x10 != 0 {
+        out |= A::SHADER_READ | A::SHADER_WRITE;
+    }
+    if access & 0x20 != 0 {
+        out |= A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+    }
+    if access & 0x40 != 0 {
+        out |= A::DEPTH_STENCIL_ATTACHMENT_READ;
+    }
+    if access & 0x80 != 0 {
+        out |= A::SHADER_READ;
+    }
+    if access & 0x200 != 0 {
+        out |= A::INDIRECT_COMMAND_READ;
+    }
+    if access & (0x400 | 0x1000) != 0 {
+        out |= A::TRANSFER_WRITE;
+    }
+    if access & (0x800 | 0x2000) != 0 {
+        out |= A::TRANSFER_READ;
+    }
+    if access & (0x400000 | 0x800000) != 0 {
+        out |= A::SHADER_READ | A::SHADER_WRITE;
+    }
+    out
+}
+
+/// Computes the union destination stage and access scope required by a D3D12 `BarrierGroups` call.
+/// Returns `None` if every entry only transitions between read states or has `SyncBefore`/`SyncAfter == NONE`.
+pub(crate) fn d3d_barrier_group_dst(g: &[BarrierGroup]) -> Option<(vk::PipelineStageFlags2, vk::AccessFlags2)> {
+    const WRITE_ACCESS: u32 = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x800000;
+    let mut dst_s = vk::PipelineStageFlags2::NONE;
+    let mut dst_a = vk::AccessFlags2::NONE;
+    let mut needed = false;
+    for group in g {
+        for b in &group.barriers {
+            let (sync, access) = match *b {
+                GroupBarrier::Global { sync, access }
+                | GroupBarrier::Texture { sync, access, .. }
+                | GroupBarrier::Buffer { sync, access, .. } => (sync, access),
+            };
+            if sync[0] == 0 || sync[1] == 0 {
+                continue;
+            }
+            if access[0] == 0x8000_0000 {
+                continue;
+            }
+            if access[0] != 0 && (access[0] & WRITE_ACCESS) == 0 {
+                continue;
+            }
+            needed = true;
+            dst_s |= map_d3d_sync(sync[1]);
+            dst_a |= map_d3d_access(access[1]);
+        }
+    }
+    needed.then_some((dst_s, dst_a))
+}
 
 impl VulkanBackend {
     /// Stages and write accesses of an op class (the source scope of a later barrier).
@@ -17,17 +192,25 @@ impl VulkanBackend {
         }
     }
 
-    /// A barrier from everything recorded since the last one to every later command.
+    /// A barrier from everything recorded since the last one to the pending destination scope.
     pub(crate) fn barrier_since(&mut self, cb: vk::CommandBuffer) {
         let (src, acc) = self.since;
-        if !src.intersects(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_COMMANDS) {
+        let pending = std::mem::take(&mut self.pending_dst);
+        let (dst_s, dst_a) = if narrow_barriers_on() && !pending.0.is_empty() {
+            pending
+        } else {
+            fallback_dst()
+        };
+        if !src.intersects(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_COMMANDS)
+            || !dst_s.intersects(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_COMMANDS)
+        {
             self.sync_stats.narrow_barriers += 1;
         }
         let b = [vk::MemoryBarrier2::default()
             .src_stage_mask(if src.is_empty() { vk::PipelineStageFlags2::TOP_OF_PIPE } else { src })
             .src_access_mask(acc)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT | vk::AccessFlags2::INDIRECT_COMMAND_READ)];
+            .dst_stage_mask(dst_s)
+            .dst_access_mask(dst_a)];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
         self.sync_stats.barriers += 1;
         self.since = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
@@ -49,6 +232,9 @@ impl VulkanBackend {
         }
         if is_copy || std::mem::take(&mut self.after_barrier) {
             self.need_barrier = true;
+            let fd = fallback_dst();
+            self.pending_dst.0 |= fd.0;
+            self.pending_dst.1 |= fd.1;
         }
         // A barrier point (or a descriptor conflict) starts a new epoch; its prologue holds the barrier,
         // the epoch's descriptor copies and its indirect-argument clamps.
@@ -81,11 +267,26 @@ impl VulkanBackend {
                 }
             }
         }
-        let atts: Vec<u64> = match class {
-            "op: draw" => self.rec.targets.iter().chain(self.rec.depth_target.iter()).map(|t| t.resource).collect(),
-            "op: clear" => self.clear_att.take().into_iter().collect(),
-            _ => vec![],
-        };
+        let mut atts = [0u64; 9];
+        let mut n_atts = 0usize;
+        match class {
+            "op: draw" => {
+                for r in self.rec.targets.iter().chain(self.rec.depth_target.iter()).map(|t| t.resource) {
+                    if n_atts < atts.len() {
+                        atts[n_atts] = r;
+                        n_atts += 1;
+                    }
+                }
+            }
+            "op: clear" => {
+                if let Some(r) = self.clear_att.take() {
+                    atts[0] = r;
+                    n_atts = 1;
+                }
+            }
+            _ => {}
+        }
+        let atts = &atts[..n_atts];
         let continuing = class == "op: draw" && self.same_pass();
         if continuing {
             // Same pass: Vulkan keeps primitive order for attachment writes, as D3D12 does.
@@ -104,7 +305,7 @@ impl VulkanBackend {
             unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
             self.sync_stats.barriers += 1;
         }
-        self.att_written.extend(atts);
+        self.att_written.extend(atts.iter().copied());
         let (st, acc) = Self::class_scope(class);
         self.since.0 |= st;
         if self.clamp_pro.is_some() && acc.contains(vk::AccessFlags2::SHADER_WRITE) {
@@ -127,6 +328,8 @@ impl VulkanBackend {
         self.sync_stats.epochs += 1;
         if !self.since.0.is_empty() {
             self.barrier_since(cb);
+        } else {
+            self.pending_dst = Default::default();
         }
         self.epoch_reads.clear();
         self.att_written.clear();
@@ -172,6 +375,8 @@ impl VulkanBackend {
                 let ran = !self.since.0.is_empty();
                 if ran {
                     self.barrier_since(pro);
+                } else {
+                    self.pending_dst = Default::default();
                 }
                 if !copies.is_empty() || !clamps.is_empty() {
                     let mut by_buf: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = vec![];
@@ -309,5 +514,72 @@ impl VulkanBackend {
             .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
         self.sync_stats.barriers += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_compute_and_rt_barriers_without_all_commands() {
+        let g = [BarrierGroup {
+            kind: 2,
+            barriers: vec![GroupBarrier::Buffer {
+                resource: 1,
+                sync: [0x80, 0x80],   // COMPUTE_SHADING -> COMPUTE_SHADING
+                access: [0x10, 0x80], // UNORDERED_ACCESS -> SHADER_RESOURCE
+                offset: 0,
+                size: u64::MAX,
+            }],
+        }];
+        let (s, a) = d3d_barrier_group_dst(&g).unwrap();
+        assert_eq!(s, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(a, vk::AccessFlags2::SHADER_READ);
+    }
+
+    #[test]
+    fn skips_read_only_and_sync_after_none() {
+        let g = [BarrierGroup {
+            kind: 1,
+            barriers: vec![
+                GroupBarrier::Texture {
+                    resource: 1,
+                    sync: [0x10, 0x80],
+                    access: [0x80, 0x80], // SHADER_RESOURCE -> SHADER_RESOURCE (read-only)
+                    layout: [0, 0],
+                    subresources: [0; 6],
+                },
+                GroupBarrier::Buffer {
+                    resource: 2,
+                    sync: [0x80, 0], // SyncAfter == NONE
+                    access: [0x10, 0],
+                    offset: 0,
+                    size: 64,
+                },
+                GroupBarrier::Buffer {
+                    resource: 3,
+                    sync: [0x80, 0x80],
+                    access: [0x8000_0000, 0x10], // AccessBefore == NO_ACCESS
+                    offset: 0,
+                    size: 64,
+                },
+            ],
+        }];
+        assert_eq!(d3d_barrier_group_dst(&g), None);
+    }
+
+    #[test]
+    fn common_access_falls_back_to_memory_read_write() {
+        let g = [BarrierGroup {
+            kind: 0,
+            barriers: vec![GroupBarrier::Global {
+                sync: [0x40, 0x2], // RENDER_TARGET -> DRAW
+                access: [0, 0],    // COMMON -> COMMON
+            }],
+        }];
+        let (s, a) = d3d_barrier_group_dst(&g).unwrap();
+        assert_eq!(s, vk::PipelineStageFlags2::ALL_GRAPHICS);
+        assert_eq!(a, vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
     }
 }

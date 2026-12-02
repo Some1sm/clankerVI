@@ -21,6 +21,12 @@ pub(crate) struct InPlace {
     pub(crate) skips: [u64; LINEAR_SKIP_REASONS.len()],
 }
 
+/// Whether GFX11 DCC flags/usage narrowing is enabled (default on; `VKB_GFX11_DCC=0` disables).
+pub(crate) fn gfx11_dcc_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VKB_GFX11_DCC").is_ok_and(|v| v.trim() == "0") == false)
+}
+
 impl VulkanBackend {
     pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
@@ -62,9 +68,11 @@ impl VulkanBackend {
         let tp = crate::tick::Tick::now();
         let props = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.optimal_tiling_features;
         self.pf("img:   of which format properties (vkGetPhysicalDeviceFormatProperties)", tp);
+        let dcc_on = gfx11_dcc_on();
+        let allow_uav = !dcc_on || (desc.flags & 4 != 0);
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        let extended = self.storage_needs_extended_usage(desc, fmt, props);
-        if props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended {
+        let extended = allow_uav && self.storage_needs_extended_usage(desc, fmt, props);
+        if allow_uav && (props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended) {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
         self.census_target(desc, fmt, is_depth || props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT));
@@ -73,7 +81,11 @@ impl VulkanBackend {
         } else if props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
             usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
         }
-        let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+        let dcc_list = if dcc_on { fmt::dcc_format_list(desc.format, fmt) } else { None };
+        let mut flags = match dcc_list {
+            Some([]) => vk::ImageCreateFlags::empty(),
+            _ => vk::ImageCreateFlags::MUTABLE_FORMAT,
+        };
         if extended {
             flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
         }
@@ -83,7 +95,10 @@ impl VulkanBackend {
         if ty == vk::ImageType::TYPE_3D {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
-        let ci = vk::ImageCreateInfo::default()
+        let mut fmt_list = dcc_list
+            .filter(|list| !list.is_empty())
+            .map(|list| vk::ImageFormatListCreateInfo::default().view_formats(list));
+        let mut ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(ty)
             .format(fmt)
@@ -94,6 +109,9 @@ impl VulkanBackend {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if let Some(list) = fmt_list.as_mut() {
+            ci = ci.push_next(list);
+        }
         unsafe {
             let t0 = crate::tick::Tick::now();
             let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;
