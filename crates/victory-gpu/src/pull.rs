@@ -274,8 +274,23 @@ fn pieces(
     let mut at = 0;
     while at < len {
         let n = (len - at).min(PIECE);
-        let (mirror, offset) = crate::um::mirror_at((src + at) as u64, n as u64).ok_or(false)?;
-        reader.copy(queue, &mirror, offset, n)?;
+        let source = src + at;
+        let (mirror, offset) = crate::um::mirror_at(source as u64, n as u64).ok_or(false)?;
+        // A reserved mirror can still contain holes or a lazy page whose
+        // GPU mapping another thread is in the middle of revealing.
+        if !crate::um::lazy::readback_visible(source, n) {
+            return Err(false);
+        }
+        if let Err(timed_out) = reader.copy(queue, &mirror, offset, n) {
+            if timed_out {
+                // The unfinished GPU copy may still read the mirror.
+                std::mem::forget(mirror);
+            }
+            return Err(timed_out);
+        }
+        if !crate::um::lazy::readback_visible(source, n) {
+            return Err(false);
+        }
         // SAFETY: the readback buffer holds `n` bytes and the caller provides
         // a destination range of `len` bytes. Title pages in that range may
         // have been unmapped while the GPU copy was in flight.
