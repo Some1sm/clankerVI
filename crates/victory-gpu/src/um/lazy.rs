@@ -187,6 +187,17 @@ pub(crate) fn want(at: usize, len: usize) {
     }
 }
 
+/// Whether a readback can use the GPU mappings covering this title range.
+pub(crate) fn readback_visible(at: usize, len: usize) -> bool {
+    if !holds(at, len) {
+        return false;
+    }
+    pages(at, len).all(|page| {
+        let entry = TABLE[page].load(Ordering::Acquire);
+        entry & BUSY == 0 && (entry & BOUND == 0 || entry & (EAGER | SEEN) != 0)
+    })
+}
+
 pub(crate) fn want_onward(at: usize) {
     if at >= SPACE.1 {
         return;
