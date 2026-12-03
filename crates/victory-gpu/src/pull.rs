@@ -276,9 +276,12 @@ fn pieces(
         let n = (len - at).min(PIECE);
         let (mirror, offset) = crate::um::mirror_at((src + at) as u64, n as u64).ok_or(false)?;
         reader.copy(queue, &mirror, offset, n)?;
-        // SAFETY: `n` bytes of the mapped buffer the copy just filled, into
-        // the caller's `len` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(reader.data, dst.add(at), n) };
+        // SAFETY: the readback buffer holds `n` bytes and the caller provides
+        // a destination range of `len` bytes. Title pages in that range may
+        // have been unmapped while the GPU copy was in flight.
+        if !unsafe { crate::safecopy::copy(dst.add(at), reader.data, n) } {
+            return Err(false);
+        }
         at += n;
     }
     Ok(())
