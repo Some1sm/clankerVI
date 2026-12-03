@@ -16,6 +16,8 @@ const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
 const MOST: usize = 128;
+// Bound a demotion wave so it does not hold lazy page mappings indefinitely.
+const DOWN_MOST: usize = 512;
 const RETIRES: usize = 12;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
@@ -315,20 +317,35 @@ pub(super) fn touched(at: usize) {
     strike(&paged, index);
 }
 
+/// Our own reads of title memory (texture refreshes, copies of buffers, by
+/// title address): each page of the card's that they read goes down at the
+/// next wave, and stays down a while ([`strike`]), as a page the title
+/// touched does. The processor reads the card's memory at about 100 MB/s at
+/// best, the PC's at over 10 GB/s (`crate::safecopy::calibrate`): run
+/// play-1201 read 13.4 GB of title memory on the card in eight minutes, and
+/// its frames whose texture refreshes read 50-140 MB took one to three
+/// seconds.
+/// Pools the title maps write-combined too: the title does not read them,
+/// we do.
 pub(crate) fn read_through(at: usize, len: usize) {
-    if len < READ || !ACTIVE.load(Ordering::Relaxed) {
+    if len < READ || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
         return;
     }
-    let Some((id, index)) = forward(at >> 16) else {
-        return;
-    };
-    let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
-        return;
-    };
-    if !paged.combined.load(Ordering::Relaxed)
-        && paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
-    {
-        paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+    let end = at.saturating_add(len).min(SPACE.1);
+    let mut held: Option<(usize, Arc<Paged>)> = None;
+    for page in at >> 16..end.div_ceil(K64) {
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        if held.as_ref().is_none_or(|(of, _)| *of != id) {
+            held = pool(id).map(|paged| (id, paged));
+        }
+        let Some((_, paged)) = held.as_ref().filter(|(_, p)| index < p.pages()) else {
+            continue;
+        };
+        if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD {
+            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        }
     }
 }
 
@@ -468,7 +485,7 @@ fn tick(ticks: u64) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves();
+    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
@@ -482,7 +499,8 @@ fn tick(ticks: u64) {
                     index,
                     weight: age,
                 };
-                if !combined && (flags & TOUCHED != 0 || touched_by_processor(paged, index)) {
+                // (In a write-combined pool only our reads say TOUCHED.)
+                if flags & TOUCHED != 0 || (!combined && touched_by_processor(paged, index)) {
                     reached.push(m);
                 } else if age >= COLD && age != u8::MAX || age == u8::MAX && settled {
                     cold.push(m);
@@ -539,6 +557,14 @@ fn tick(ticks: u64) {
                     }
                     continue;
                 }
+            } else {
+                // A page of a write-combined pool our reads brought down
+                // waits out its strikes before it goes up again.
+                let quiet = paged.quiet[index].load(Ordering::Relaxed);
+                if quiet != 0 {
+                    paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
+                    continue;
+                }
             }
             up.push(Move {
                 id: *id,
@@ -560,11 +586,9 @@ fn tick(ticks: u64) {
         pages as u64
     };
     let mut freed = 0;
-    let struck: Vec<(usize, usize)> = reached.iter().map(|m| (m.id, m.index)).collect();
     if !reached.is_empty() {
-        let most = reached.len();
         let mut all = usize::MAX;
-        freed += planned(reached, most, false, DOWN_TOUCHED, &mut all) * K64 as u64;
+        freed += planned(reached, DOWN_MOST, false, DOWN_TOUCHED, &mut all) * K64 as u64;
     }
     if pressed && moves() {
         let need = LOW.saturating_sub(free).max(live.saturating_sub(room));
@@ -590,6 +614,14 @@ fn tick(ticks: u64) {
             planned(seen, left, true, UP_SEEN, &mut budget);
         }
     }
+    // Those going down for a touch or a read of ours are struck once moved;
+    // those past `DOWN_MOST` stay touched for the next wave.
+    let struck: Vec<(usize, usize)> = plan
+        .iter()
+        .filter(|&&(_, _, what)| what == DOWN_TOUCHED)
+        .flat_map(|(runs, ..)| runs.iter())
+        .flat_map(|&(id, first, n)| (first..first + n).map(move |index| (id, index)))
+        .collect();
     for (runs, card, _) in &plan {
         for &(id, first, n) in runs {
             let Some(paged) = by_id(id) else {
@@ -667,6 +699,20 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
 fn moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
+}
+
+/// Whether pages the card was shown and the title never touched go up as
+/// well, after the warm ones (`VICTORY_PAGES_SEEN=1`). Off unless asked:
+/// "shown" takes in whole stretches from what the card reads by address to
+/// the end of its span (`lazy::want_onward`, up to 1 GiB), far more than the
+/// card reads. Run play-1201 (RX 7900 XTX) took 46,000 of them up, 2.9 GB at
+/// 8 MB/s for as long as it ran, while the processor read 13.4 GB of title
+/// memory on the card through the BAR ([`read_through`]) and the budget left
+/// to the textures' host copies shrank from 20.4 to 17.6 GB. What they gave
+/// where measured: 41.1 to 41.4 fps (RX 9070).
+fn seen_moves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1"))
 }
 
 pub(super) fn line() -> Option<String> {
