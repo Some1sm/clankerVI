@@ -2382,6 +2382,8 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
+        // `SLOT_STRIDES` is host-immutable, so stores/barriers cannot invalidate cross-block CSE.
+        self.s.m.mark_pure(r);
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
         self.strides.insert(key, v);

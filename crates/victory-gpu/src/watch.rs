@@ -1724,7 +1724,7 @@ pub(crate) fn look_at_holes() {
     const PARTS: usize = 100;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
-        let g = guards();
+        let g = guards_shared();
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g
             .held
@@ -2297,21 +2297,29 @@ fn guard_shared(
     written
 }
 
+/// Max blocks claimed at once by [`protect_claimed`] so faulting title threads
+/// wait on at most a small chunk rather than an entire multi-megabyte run.
+const PROTECT_CHUNK: usize = 32;
+
 /// [`protect`] of `[from, to)` with the lock shared: of the blocks whose
 /// claims can be had now, each run, its other views' blocks only where their
 /// claims can be had too.
-fn protect_claimed(g: &Guards, from: usize, to: usize) {
-    let mut claims = Claims::none();
-    let mut start = None;
-    for block in from..to {
-        if claims.try_one(block) {
-            start.get_or_insert(block);
-        } else if let Some(s) = start.take() {
-            protect_run(g, s, block, &mut claims);
+fn protect_claimed(g: &Guards, mut from: usize, to: usize) {
+    while from < to {
+        let chunk_end = (from + PROTECT_CHUNK).min(to);
+        let mut claims = Claims::none();
+        let mut start = None;
+        for block in from..chunk_end {
+            if claims.try_one(block) {
+                start.get_or_insert(block);
+            } else if let Some(s) = start.take() {
+                protect_run(g, s, block, &mut claims);
+            }
         }
-    }
-    if let Some(s) = start {
-        protect_run(g, s, to, &mut claims);
+        if let Some(s) = start {
+            protect_run(g, s, chunk_end, &mut claims);
+        }
+        from = chunk_end;
     }
 }
 
@@ -2673,15 +2681,22 @@ pub fn writing(at: usize, len: usize) {
 }
 
 pub fn reading(at: usize, len: usize) {
-    let mut pending = false;
-    crate::um::lazy::each_pending(at, len, |_| pending = true);
-    if !pending {
+    let mut saw_pending = false;
+    let mut made = 0;
+    crate::um::lazy::each_pending(at, len, |page| {
+        saw_pending = true;
+        let block = page / BLOCK;
+        let _claim = Claims::wait_for(&[block]);
+        if !PROTECTED.any(block, block + 1) {
+            made += u64::from(crate::um::lazy::materialize(page));
+        }
+    });
+    if !saw_pending {
         return;
     }
     let g = guards_timed();
-    let mut made = 0;
     crate::um::lazy::each_pending(at, len, |page| {
-        made += u64::from(crate::um::lazy::materialize(page))
+        made += u64::from(crate::um::lazy::materialize(page));
     });
     crate::um::lazy::for_kernel(made);
     open(&g, at, at.saturating_add(len));
@@ -2699,11 +2714,18 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let mut made = 0;
+    crate::um::lazy::each_pending(at, len, |page| {
+        let block = page / BLOCK;
+        let _claim = Claims::wait_for(&[block]);
+        if !PROTECTED.any(block, block + 1) {
+            made += u64::from(crate::um::lazy::materialize(page));
+        }
+    });
     {
         let mut g = guards_timed();
-        let mut made = 0;
         crate::um::lazy::each_pending(at, len, |page| {
-            made += u64::from(crate::um::lazy::materialize(page))
+            made += u64::from(crate::um::lazy::materialize(page));
         });
         crate::um::lazy::for_kernel(made);
         open(&g, at, at.saturating_add(len));

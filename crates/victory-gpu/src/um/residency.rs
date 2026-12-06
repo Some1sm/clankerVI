@@ -4,19 +4,19 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(200);
-const COLD: u8 = 250;
+const COLD: u8 = 150;
 const NEVER: u64 = 600;
 const BUSY: usize = 512;
 const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
-const PROBATION: u8 = 25;
-const WARM: u8 = 3;
+const PROBATION: u8 = 10;
+const WARM: u8 = 2;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
-const MOST: usize = 128;
-const RETIRES: usize = 12;
+const MOST: usize = 384;
+const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
 
@@ -25,6 +25,13 @@ const RETIRED: u8 = 2;
 const CROWDED: u8 = 4;
 const TOUCHED: u8 = 8;
 const STRIKES: u8 = 0xf0;
+/// Strikes after which a non-combined page stays in RAM permanently
+/// (prevents endless probation thrashing; from `VIctory-xmem-RDNA3` / `7910104`).
+const SETTLED: u8 = 4;
+
+fn settled_strikes(flags: u8) -> bool {
+    (flags & STRIKES) >> 4 >= SETTLED
+}
 
 const UP: usize = 0;
 const DOWN_COLD: usize = 1;
@@ -519,6 +526,9 @@ fn tick(ticks: u64) {
                 let real = touched_by_processor(paged, index);
                 if flags & RETIRED != 0 && real {
                     strike(paged, index);
+                    continue;
+                }
+                if settled_strikes(flags) {
                     continue;
                 }
                 if quiet != 0 {

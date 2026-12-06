@@ -5,10 +5,10 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod census;
-pub(crate) mod opt;
+pub mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -171,7 +171,7 @@ struct Inst {
     op: Op,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Term {
     Br(usize),
     CondBr(V, usize, usize),
@@ -228,6 +228,9 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Loads from host-immutable runtime tables (`SLOT_MEMORY`, `SLOT_STRIDES`)
+    /// that stay constant for the invocation and can be CSE'd past stores.
+    pure_loads: HashSet<u32>,
 }
 
 impl Module {
@@ -317,8 +320,9 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+
     /// The value of an integer constant; `None` for anything else.
-    pub(crate) fn int_value(&self, v: V) -> Option<i64> {
+    pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(x) => Some(x),
@@ -394,6 +398,14 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Marks a load instruction as pure across the entire shader invocation
+    /// (`SLOT_MEMORY`, `SLOT_STRIDES`), allowing CSE/LICM past conditional fault stores.
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
         }
     }
 

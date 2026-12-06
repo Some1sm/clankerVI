@@ -4917,6 +4917,8 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        // Host-immutable `SLOT_MEMORY` directory load: safe for cross-block CSE past fault stores.
+        self.s.m.mark_pure(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         (page, number, start)

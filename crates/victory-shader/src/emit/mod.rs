@@ -215,15 +215,22 @@ pub(crate) fn builder_bounds() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: the default passes (`63`: [`bitcode::opt::DEAD`] through
+///   [`bitcode::opt::FIRST`]; passes `64..=1024` are opt-in because they can
+///   hurt RADV ACO occupancy).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
 ///   says about its condition, 16 one read for one place within a block,
 ///   32 a first-lane read of two host waves without the round that asks
-///   which half has a lane (where every lane has one).
-///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   which half has a lane (where every lane has one),
+///   64 the dwords of one console load read by one call for every four,
+///   128 global-buffer-aware cross-block CSE for `RawBuffer` SRVs (with loop
+///   headers pinned),
+///   256 control-flow simplification and guard diamond coalescing,
+///   512 loop-invariant code motion over reducible natural loops,
+///   1024 exact instruction combining, known-bits folding, and float
+///   `Select` + `PHI` web promotion.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -1384,12 +1391,14 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(usual, 63);
+        assert_eq!(all, 2047);
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("1279")), 1279);
+        assert_eq!(parse_shader_opt(Some("2047")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

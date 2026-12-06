@@ -860,7 +860,7 @@ impl Memory {
     /// The bytes of a packed structure title memory has at `address` by now,
     /// and its first two dwords.
     fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
-        if address & 0xFF != 0 {
+        if address & 0xFF != 0 || !crate::texture::gpu_mapped(address as *const u8, 8) {
             return None;
         }
         let mut header = [0u8; 8];
