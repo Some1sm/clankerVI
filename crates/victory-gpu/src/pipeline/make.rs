@@ -42,7 +42,8 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
-    /// A pass over the screen ([`GraphicsState::screen_pass`]).
+    /// A pass over the screen ([`GraphicsState::screen_pass`]) or a
+    /// one-time bake/LUT shader (`Shader::bake`).
     screen: bool,
 }
 
@@ -67,7 +68,8 @@ impl Pending {
                 .as_bytes(),
         );
         Pending {
-            screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            screen: graphics.as_ref().is_some_and(|g| g.screen_pass())
+                || shaders.iter().any(|s| s.bake),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),

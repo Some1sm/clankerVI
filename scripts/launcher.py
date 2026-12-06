@@ -79,8 +79,8 @@ class LauncherConfig:
     fsr_scale: str = "Performance (0.50)"
     fsr_version: str = "3.1 (Fast RDNA3)"
     adapter: str = "7900 XTX"
-    fsr: bool = True
-    fg: bool = True
+    fsr: bool = False
+    fg: bool = False
     fg_vsync: bool = False
     raytracing: bool = False
 

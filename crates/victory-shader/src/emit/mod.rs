@@ -134,9 +134,9 @@ pub const OP_BDA_STORE_U32X4: u32 = 0x7003;
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, VKBACK_RAW_VIEWS, host_bvh64, host_direct_bda, host_settings,
-    set_host_bvh64, set_host_direct_bda, set_host_max_wave, set_host_rdna, set_thread_max_wave,
-    set_vkback_host,
+    DEAD_MARK, DEAD_MARKS, VKBACK_RAW_VIEWS, heap_first_lane, host_bvh64, host_direct_bda,
+    host_settings, set_host_amd, set_host_bvh64, set_host_direct_bda, set_host_max_wave,
+    set_host_rdna, set_thread_max_wave, set_vkback_host,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -495,6 +495,18 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
 }
 
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_once(container);
+    // A host whose widest waves are 64 lanes (AMD RDNA) also runs waves of 32: a program
+    // refused for 64 lanes is tried once more with the forms for 32-lane waves.
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && lower::host_runs_wave64()
+        && let Ok(shader) = lower::with_forced_wave32(|| translate_once(container))
+    {
+        return Ok(shader);
+    }
+    first
+}
+
+fn translate_once(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -669,6 +681,34 @@ pub(crate) fn emit(
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
+    // A console wave64 compute program on a 64-lane host refused where not every lane
+    // runs: try without early-outs and without skips before falling back to wave32.
+    if lower::host_max_wave() != 32
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+    {
+        for form_prog in [
+            ir::without_early_outs(p),
+            ir::without_skips(p, false),
+            ir::without_skips(p, true),
+        ] {
+            let Some(fp) = form_prog else { continue };
+            let Ok(st2) = structure::structure(&fp) else {
+                continue;
+            };
+            let Ok(io2) = io::raise(&fp, native) else {
+                continue;
+            };
+            let Ok(res2) = resource::track(&fp, &native.layout, native.stage, Some(&st2)) else {
+                continue;
+            };
+            let again = emit_program(c, native, &fp, &st2, &io2, &res2);
+            if again.is_ok() {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+    }
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);

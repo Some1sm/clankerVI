@@ -834,6 +834,7 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
+            victory_shader::emit::set_host_amd(amd);
             victory_shader::emit::set_host_rdna(
                 amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
             );
@@ -847,6 +848,7 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 hw_bvh,
                 direct_bda,
+                heap_first_lane = victory_shader::emit::heap_first_lane(),
                 "hardware RADV.bvh64 ray-tracing & direct BDA global memory"
             );
         }
