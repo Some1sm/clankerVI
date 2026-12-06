@@ -133,6 +133,7 @@ impl VulkanBackend {
         if !self.precise {
             self.barrier_all(cb);
         }
+        self.copy_dst = (buffer != 0).then_some(buffer);
         let cb = self.pre_op(cb, "op: copy");
         for (k, chunk) in data.chunks(65536).enumerate() {
             unsafe { self.vk.cmd_update_buffer(cb, d.buffer, d.offset + k as u64 * 65536, chunk) };
@@ -161,6 +162,7 @@ impl VulkanBackend {
         if !self.precise {
             self.barrier_all(cb);
         }
+        self.copy_dst = None;
         let cb = self.pre_op(cb, "op: copy");
         unsafe { self.vk.cmd_update_buffer(cb, d.buffer, d.offset, &bytes[..n as usize]) };
         self.dirty = true;

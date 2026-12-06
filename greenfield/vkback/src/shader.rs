@@ -169,6 +169,12 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
     Some(h.finalize().to_hex()[..16].to_owned())
 }
 
+/// Whether direct RDNA 2 -> SPIR-V 1.6 compilation inside `vkback` is enabled for eligible
+/// compute shaders (`VKB_DIRECT_SPIRV=0` disables it).
+pub fn direct_spirv_on() -> bool {
+    std::env::var("VKB_DIRECT_SPIRV").ok().as_deref() != Some("0")
+}
+
 /// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
 /// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
 /// and of the two tool binaries (`tools_fingerprint`). Also: the tools' build, for the log. It
@@ -200,6 +206,9 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, Strin
     let mut h = blake3::Hasher::new();
     h.update(said.as_bytes());
     h.update(build.as_bytes());
+    if direct_spirv_on() {
+        h.update(b"vkb-direct-spirv-v1");
+    }
     Ok((format!("tr-{}", &h.finalize().to_hex()[..16]), build))
 }
 

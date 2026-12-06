@@ -129,6 +129,130 @@ pub enum Op {
     PrimitiveRestartEnable(bool),
 }
 
+/// Whether `op` is legal to record into a command buffer on a compute-only queue (`VK_QUEUE_COMPUTE_BIT`).
+pub fn is_compute_safe(op: &Op) -> bool {
+    match op {
+        Op::Barrier(..)
+        | Op::Barrier2(..)
+        | Op::CopyBuffer(..)
+        | Op::CopyBufferToImage(..)
+        | Op::CopyImageToBuffer(..)
+        | Op::CopyImage(..)
+        | Op::ClearColor(..)
+        | Op::FillBuffer(..)
+        | Op::Push { .. }
+        | Op::UpdateBuffer { .. }
+        | Op::Dispatch(..)
+        | Op::DispatchIndirect(..)
+        | Op::Timestamp2(..)
+        | Op::ResetQueryPool(..) => true,
+        Op::BindPipeline(bp, _) | Op::BindDescriptors(bp, _, _) => *bp == vk::PipelineBindPoint::COMPUTE,
+        Op::ResolveImage(..)
+        | Op::ClearDepth(..)
+        | Op::ClearAttachments(..)
+        | Op::BeginRendering(..)
+        | Op::EndRendering
+        | Op::BindVertexBuffer { .. }
+        | Op::BindVertexBuffers { .. }
+        | Op::BindIndexBuffer(..)
+        | Op::BindIndexBuffer2(..)
+        | Op::Draw(..)
+        | Op::DrawIndexed(..)
+        | Op::DrawIndirect(..)
+        | Op::DrawIndexedIndirect(..)
+        | Op::DrawMesh(..)
+        | Op::DrawMeshIndirect(..)
+        | Op::BeginQuery(..)
+        | Op::EndQuery(..)
+        | Op::Viewports(..)
+        | Op::Scissors(..)
+        | Op::StencilReference(..)
+        | Op::StencilWriteMask(..)
+        | Op::BlendConstants(..)
+        | Op::DepthBounds(..)
+        | Op::DepthWriteEnable(..)
+        | Op::PrimitiveTopology(..)
+        | Op::PrimitiveRestartEnable(..) => false,
+    }
+}
+
+#[inline]
+fn sanitize_compute_stage(s: vk::PipelineStageFlags) -> vk::PipelineStageFlags {
+    use vk::PipelineStageFlags as S;
+    let legal = S::TOP_OF_PIPE | S::BOTTOM_OF_PIPE | S::DRAW_INDIRECT | S::COMPUTE_SHADER | S::TRANSFER | S::HOST | S::ALL_COMMANDS;
+    let m = s & legal;
+    if !s.is_empty() && m.is_empty() { S::ALL_COMMANDS } else { m }
+}
+
+#[inline]
+fn sanitize_compute_access(a: vk::AccessFlags) -> vk::AccessFlags {
+    use vk::AccessFlags as A;
+    let legal = A::INDIRECT_COMMAND_READ
+        | A::UNIFORM_READ
+        | A::SHADER_READ
+        | A::SHADER_WRITE
+        | A::TRANSFER_READ
+        | A::TRANSFER_WRITE
+        | A::HOST_READ
+        | A::HOST_WRITE
+        | A::MEMORY_READ
+        | A::MEMORY_WRITE;
+    let m = a & legal;
+    if !a.is_empty() && m.is_empty() { A::MEMORY_READ | A::MEMORY_WRITE } else { m }
+}
+
+#[inline]
+fn sanitize_compute_stage2(s: vk::PipelineStageFlags2) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    let legal = S::from_raw(
+        S::TOP_OF_PIPE.as_raw()
+            | S::BOTTOM_OF_PIPE.as_raw()
+            | S::DRAW_INDIRECT.as_raw()
+            | S::COMPUTE_SHADER.as_raw()
+            | S::COPY.as_raw()
+            | S::RESOLVE.as_raw()
+            | S::BLIT.as_raw()
+            | S::CLEAR.as_raw()
+            | S::ALL_TRANSFER.as_raw()
+            | S::HOST.as_raw()
+            | S::ALL_COMMANDS.as_raw(),
+    );
+    let m = s & legal;
+    if !s.is_empty() && m.is_empty() { S::ALL_COMMANDS } else { m }
+}
+
+#[inline]
+fn sanitize_compute_access2(a: vk::AccessFlags2) -> vk::AccessFlags2 {
+    use vk::AccessFlags2 as A;
+    let legal = A::from_raw(
+        A::INDIRECT_COMMAND_READ.as_raw()
+            | A::UNIFORM_READ.as_raw()
+            | A::SHADER_READ.as_raw()
+            | A::SHADER_WRITE.as_raw()
+            | A::TRANSFER_READ.as_raw()
+            | A::TRANSFER_WRITE.as_raw()
+            | A::HOST_READ.as_raw()
+            | A::HOST_WRITE.as_raw()
+            | A::MEMORY_READ.as_raw()
+            | A::MEMORY_WRITE.as_raw(),
+    );
+    let m = a & legal;
+    if !a.is_empty() && m.is_empty() {
+        A::from_raw(A::MEMORY_READ.as_raw() | A::MEMORY_WRITE.as_raw())
+    } else {
+        m
+    }
+}
+
+/// Strips graphics-only stage/access flags so a `MemoryBarrier2` is valid on a compute queue.
+pub fn sanitize_compute_barrier2(b: &vk::MemoryBarrier2<'static>) -> vk::MemoryBarrier2<'static> {
+    vk::MemoryBarrier2::default()
+        .src_stage_mask(sanitize_compute_stage2(b.src_stage_mask))
+        .src_access_mask(sanitize_compute_access2(b.src_access_mask))
+        .dst_stage_mask(sanitize_compute_stage2(b.dst_stage_mask))
+        .dst_access_mask(sanitize_compute_access2(b.dst_access_mask))
+}
+
 /// A command buffer's recorded commands.
 #[derive(Default)]
 pub struct TapeData {
@@ -204,9 +328,24 @@ impl Store {
         self.count(1, 1);
     }
 
-    /// The tapes of the virtual command buffers in `cbs` as one batch for submission `serial`; None
-    /// when `cbs` has none.
+    pub fn all_compute_safe(&self, cbs: &[vk::CommandBuffer]) -> bool {
+        if cbs.is_empty() || !cbs.iter().all(|c| is_virtual(*c)) {
+            return false;
+        }
+        let t = self.tapes.borrow();
+        cbs.iter().all(|cb| {
+            t.get(&(cb.as_raw() & !TAG_MASK))
+                .is_some_and(|td| td.ops.iter().all(is_compute_safe))
+        })
+    }
+
     pub fn batch(&self, cbs: &[vk::CommandBuffer], serial: u64) -> Option<Batch> {
+        self.batch_for(cbs, serial, vk::Semaphore::null(), false)
+    }
+
+    /// The tapes of the virtual command buffers in `cbs` as one batch for submission `serial` on `timeline`;
+    /// `None` when `cbs` has no virtual command buffers.
+    pub fn batch_for(&self, cbs: &[vk::CommandBuffer], serial: u64, timeline: vk::Semaphore, is_compute: bool) -> Option<Batch> {
         let mut ids = vec![];
         let mut data = vec![];
         let mut t = self.tapes.borrow_mut();
@@ -222,7 +361,7 @@ impl Store {
         let n = ids.len();
         let mut order: Vec<(u64, usize)> = ids.iter().copied().zip(0..).collect();
         order.sort_unstable();
-        Some(Batch { order, tapes: data, out: (0..n).map(|_| AtomicU64::new(0)).collect(), next: AtomicUsize::new(0), left: Mutex::new(n), cv: Condvar::new(), serial })
+        Some(Batch { order, tapes: data, out: (0..n).map(|_| AtomicU64::new(0)).collect(), next: AtomicUsize::new(0), left: Mutex::new(n), cv: Condvar::new(), serial, timeline, is_compute })
     }
 
     pub fn clear(&self) {
@@ -241,12 +380,13 @@ pub struct Tape {
     /// The renderer's command pool (real command buffers).
     pool: vk::CommandPool,
     family: u32,
+    compute_family: Option<u32>,
     pub store: Store,
     /// Whether the current list's command buffers are virtual (set at its start, `taping`).
     pub list_taping: Cell<bool>,
     workers: RefCell<Vec<(std::sync::mpsc::Sender<Arc<Batch>>, std::thread::JoinHandle<()>)>>,
-    /// Replays on the renderer when no worker thread could be started (deliberate fallback).
-    fallback: RefCell<Option<WorkerState>>,
+    /// Replays on the renderer when no worker thread could be started (graphics, optional compute).
+    fallback: RefCell<(Option<WorkerState>, Option<WorkerState>)>,
     /// Batches handed to the workers whose command buffers are not submitted yet (`flush_held`).
     pub pending: RefCell<Vec<Arc<Batch>>>,
     /// Command buffers whose replay failed (submitted without them), since the last ask.
@@ -259,8 +399,8 @@ pub struct Tape {
 }
 
 impl Tape {
-    pub fn new(f: Fns, pool: vk::CommandPool, family: u32) -> Tape {
-        Tape { f: Arc::new(f), pool, family, store: Store::default(), list_taping: Cell::new(false), workers: Default::default(), fallback: Default::default(), pending: Default::default(), failed: Default::default(), ledger: Default::default(), desc: Default::default() }
+    pub fn new(f: Fns, pool: vk::CommandPool, family: u32, compute_family: Option<u32>) -> Tape {
+        Tape { f: Arc::new(f), pool, family, compute_family, store: Store::default(), list_taping: Cell::new(false), workers: Default::default(), fallback: Default::default(), pending: Default::default(), failed: Default::default(), ledger: Default::default(), desc: Default::default() }
     }
 
     fn push(&self, cb: vk::CommandBuffer, op: Op) {
@@ -303,15 +443,24 @@ impl Tape {
     /// At an Execute's submit (after `bump_serial`): hands the tapes of the virtual command buffers in
     /// `cbs` to the workers, to be in Vulkan once the batch's `wait` returns. None when `cbs` has none.
     pub fn take(&self, cbs: &[vk::CommandBuffer], serial: u64, timeline: vk::Semaphore) -> Option<Arc<Batch>> {
-        let b = Arc::new(self.store.batch(cbs, serial)?);
+        self.take_for(cbs, serial, timeline, false).0
+    }
+
+    /// Like `take`, optionally routing compute-safe batches onto the dedicated compute queue family pool.
+    /// Returns `(batch, routed_to_compute)`.
+    pub fn take_for(&self, cbs: &[vk::CommandBuffer], serial: u64, timeline: vk::Semaphore, want_compute: bool) -> (Option<Arc<Batch>>, bool) {
+        let use_compute = want_compute && self.compute_family.is_some() && self.store.all_compute_safe(cbs);
+        let Some(b) = self.store.batch_for(cbs, serial, timeline, use_compute).map(Arc::new) else {
+            return (None, use_compute);
+        };
         let n = b.tapes.len();
         let want = (REC_THREADS.get() as usize).clamp(1, MAX_THREADS);
         let mut w = self.workers.borrow_mut();
         while w.len() < want {
             let (tx, rx) = std::sync::mpsc::channel::<Arc<Batch>>();
-            let (f, family, failed) = (self.f.clone(), self.family, self.failed.clone());
+            let (f, family, compute_family, failed) = (self.f.clone(), self.family, self.compute_family, self.failed.clone());
             let k = w.len();
-            match std::thread::Builder::new().name(format!("vkback-rec{k}")).spawn(move || worker(&f, family, timeline, &rx, &failed)) {
+            match std::thread::Builder::new().name(format!("vkback-rec{k}")).spawn(move || worker(&f, family, compute_family, &rx, &failed)) {
                 Ok(h) => w.push((tx, h)),
                 Err(_) => break,
             }
@@ -320,11 +469,18 @@ impl Tape {
         let sent = w.iter().take(want.min(n)).filter(|(tx, _)| tx.send(b.clone()).is_ok()).count();
         if sent == 0 {
             let mut fb = self.fallback.borrow_mut();
-            let st = fb.get_or_insert_with(|| WorkerState { pool: make_pool(&self.f.dev, self.family), free: vec![], inflight: Default::default() });
+            let fam = if use_compute { self.compute_family.unwrap_or(self.family) } else { self.family };
+            let slot = if use_compute { &mut fb.1 } else { &mut fb.0 };
+            let st = slot.get_or_insert_with(|| WorkerState { pool: make_pool(&self.f.dev, fam), free: vec![], inflight: Default::default() });
             st.retire(&self.f, timeline);
-            st.run(&b, &self.failed, |t, st| st.record(&self.f, t));
+            st.run(&b, &self.failed, |t, st| st.record_for(&self.f, t, use_compute));
         }
-        Some(b)
+        (Some(b), use_compute)
+    }
+
+    /// Can every virtual command buffer in `cbs` be replayed onto a compute-only queue?
+    pub fn can_compute(&self, cbs: &[vk::CommandBuffer]) -> bool {
+        self.compute_family.is_some() && self.store.all_compute_safe(cbs)
     }
 
     /// The profile line's part since the last one: what was taped and on how many threads.
@@ -340,8 +496,12 @@ impl Tape {
             drop(tx);
             let _ = h.join();
         }
-        if let Some(st) = self.fallback.borrow_mut().take() {
-            unsafe { self.f.dev.destroy_command_pool(st.pool, None) };
+        let mut fb = self.fallback.borrow_mut();
+        let (fb0, fb1) = &mut *fb;
+        for slot in [fb0, fb1] {
+            if let Some(st) = slot.take() {
+                unsafe { self.f.dev.destroy_command_pool(st.pool, None) };
+            }
         }
     }
 }
@@ -356,6 +516,8 @@ pub struct Batch {
     left: Mutex<usize>,
     cv: Condvar,
     serial: u64,
+    timeline: vk::Semaphore,
+    is_compute: bool,
 }
 
 impl Batch {
@@ -438,7 +600,7 @@ impl WorkerState {
         }
     }
 
-    fn record(&mut self, f: &Fns, t: &TapeData) -> Option<vk::CommandBuffer> {
+    fn record_for(&mut self, f: &Fns, t: &TapeData, is_compute: bool) -> Option<vk::CommandBuffer> {
         unsafe {
             let cb = match self.free.pop() {
                 Some(c) => c,
@@ -449,7 +611,7 @@ impl WorkerState {
                 return None;
             }
             for op in &t.ops {
-                replay(f, cb, op, &t.bytes);
+                replay_for(f, cb, op, &t.bytes, is_compute);
             }
             if f.dev.end_command_buffer(cb).is_err() {
                 self.free.push(cb);
@@ -461,6 +623,9 @@ impl WorkerState {
 
     /// Command buffers of submissions the GPU has finished go back to `free`.
     fn retire(&mut self, f: &Fns, timeline: vk::Semaphore) {
+        if timeline == vk::Semaphore::null() {
+            return;
+        }
         let done = unsafe { f.dev.get_semaphore_counter_value(timeline) }.unwrap_or(0);
         while self.inflight.front().is_some_and(|x| x.0 <= done) {
             let (_, cb) = self.inflight.pop_front().unwrap();
@@ -469,32 +634,112 @@ impl WorkerState {
     }
 }
 
-fn worker(f: &Fns, family: u32, timeline: vk::Semaphore, rx: &std::sync::mpsc::Receiver<Arc<Batch>>, failed: &AtomicU64) {
-    let mut st = WorkerState { pool: make_pool(&f.dev, family), free: vec![], inflight: Default::default() };
+fn worker(
+    f: &Fns,
+    family: u32,
+    compute_family: Option<u32>,
+    rx: &std::sync::mpsc::Receiver<Arc<Batch>>,
+    failed: &AtomicU64,
+) {
+    let mut gfx = WorkerState { pool: make_pool(&f.dev, family), free: vec![], inflight: Default::default() };
+    let mut comp = compute_family.map(|cf| WorkerState { pool: make_pool(&f.dev, cf), free: vec![], inflight: Default::default() });
     while let Ok(b) = rx.recv() {
-        st.retire(f, timeline);
+        let is_compute = b.is_compute && comp.is_some();
+        let st = if is_compute { comp.as_mut().unwrap() } else { &mut gfx };
+        st.retire(f, b.timeline);
         if st.pool == vk::CommandPool::null() {
+            let fam = if is_compute { compute_family.unwrap_or(family) } else { family };
             // No pool: every tape of the batch fails (counted), so the batch still completes.
-            st.pool = make_pool(&f.dev, family);
+            st.pool = make_pool(&f.dev, fam);
         }
-        st.run(&b, failed, |t, st| st.record(f, t));
+        st.run(&b, failed, |t, st| st.record_for(f, t, is_compute));
     }
     // The backend is going (device idle): the pool and its command buffers with it.
-    if st.pool != vk::CommandPool::null() {
-        unsafe { f.dev.destroy_command_pool(st.pool, None) };
+    if gfx.pool != vk::CommandPool::null() {
+        unsafe { f.dev.destroy_command_pool(gfx.pool, None) };
+    }
+    if let Some(c) = comp
+        && c.pool != vk::CommandPool::null()
+    {
+        unsafe { f.dev.destroy_command_pool(c.pool, None) };
     }
 }
 
-/// Records one command into a real command buffer.
+/// Records one command into a real command buffer (`is_compute` sanitizes barrier stages/accesses).
 ///
 /// # Safety
 /// `cb` is recording, from a pool this thread owns; the op's handles are alive.
 pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
+    unsafe { replay_for(f, cb, op, bytes, false) }
+}
+
+/// Like [`replay`], sanitizing barriers when recording onto a compute-only queue.
+///
+/// # Safety
+/// `cb` is recording, from a pool matching `is_compute`; the op's handles are alive.
+pub unsafe fn replay_for(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8], is_compute: bool) {
     let d = &f.dev;
     unsafe {
         match op {
-            Op::Barrier(s, t, dep, m, b, i) => d.cmd_pipeline_barrier(cb, *s, *t, *dep, m, b, i),
-            Op::Barrier2(flags, m, b, i) => d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(*flags).memory_barriers(m).buffer_memory_barriers(b).image_memory_barriers(i)),
+            Op::Barrier(s, t, dep, m, b, i) => {
+                if !is_compute {
+                    d.cmd_pipeline_barrier(cb, *s, *t, *dep, m, b, i);
+                } else {
+                    let ms: Vec<_> = m
+                        .iter()
+                        .map(|x| vk::MemoryBarrier {
+                            src_access_mask: sanitize_compute_access(x.src_access_mask),
+                            dst_access_mask: sanitize_compute_access(x.dst_access_mask),
+                            ..*x
+                        })
+                        .collect();
+                    let bs: Vec<_> = b
+                        .iter()
+                        .map(|x| vk::BufferMemoryBarrier {
+                            src_access_mask: sanitize_compute_access(x.src_access_mask),
+                            dst_access_mask: sanitize_compute_access(x.dst_access_mask),
+                            ..*x
+                        })
+                        .collect();
+                    let is: Vec<_> = i
+                        .iter()
+                        .map(|x| vk::ImageMemoryBarrier {
+                            src_access_mask: sanitize_compute_access(x.src_access_mask),
+                            dst_access_mask: sanitize_compute_access(x.dst_access_mask),
+                            ..*x
+                        })
+                        .collect();
+                    d.cmd_pipeline_barrier(cb, sanitize_compute_stage(*s), sanitize_compute_stage(*t), *dep, &ms, &bs, &is);
+                }
+            }
+            Op::Barrier2(flags, m, b, i) => {
+                if !is_compute {
+                    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(*flags).memory_barriers(m).buffer_memory_barriers(b).image_memory_barriers(i));
+                } else {
+                    let ms: Vec<_> = m.iter().map(sanitize_compute_barrier2).collect();
+                    let bs: Vec<_> = b
+                        .iter()
+                        .map(|x| vk::BufferMemoryBarrier2 {
+                            src_stage_mask: sanitize_compute_stage2(x.src_stage_mask),
+                            src_access_mask: sanitize_compute_access2(x.src_access_mask),
+                            dst_stage_mask: sanitize_compute_stage2(x.dst_stage_mask),
+                            dst_access_mask: sanitize_compute_access2(x.dst_access_mask),
+                            ..*x
+                        })
+                        .collect();
+                    let is: Vec<_> = i
+                        .iter()
+                        .map(|x| vk::ImageMemoryBarrier2 {
+                            src_stage_mask: sanitize_compute_stage2(x.src_stage_mask),
+                            src_access_mask: sanitize_compute_access2(x.src_access_mask),
+                            dst_stage_mask: sanitize_compute_stage2(x.dst_stage_mask),
+                            dst_access_mask: sanitize_compute_access2(x.dst_access_mask),
+                            ..*x
+                        })
+                        .collect();
+                    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(*flags).memory_barriers(&ms).buffer_memory_barriers(&bs).image_memory_barriers(&is));
+                }
+            }
             Op::CopyBuffer(s, t, r) => d.cmd_copy_buffer(cb, *s, *t, r),
             Op::CopyBufferToImage(s, i, l, r) => d.cmd_copy_buffer_to_image(cb, *s, *i, *l, r),
             Op::CopyImageToBuffer(i, l, s, r) => d.cmd_copy_image_to_buffer(cb, *i, *l, *s, r),
@@ -828,5 +1073,28 @@ mod tests {
         let v = s.open();
         let r = vk::CommandBuffer::from_raw(0x7f00_0000_1000);
         assert_eq!(real(&[v, r]), [r]);
+    }
+
+    #[test]
+    fn compute_safety_and_barrier_sanitization() {
+        assert!(is_compute_safe(&Op::Dispatch(1, 1, 1)));
+        assert!(is_compute_safe(&Op::BindPipeline(vk::PipelineBindPoint::COMPUTE, vk::Pipeline::null())));
+        assert!(!is_compute_safe(&Op::BindPipeline(vk::PipelineBindPoint::GRAPHICS, vk::Pipeline::null())));
+        assert!(!is_compute_safe(&Op::Draw(3, 1, 0, 0)));
+        assert!(!is_compute_safe(&Op::EndRendering));
+
+        let b = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::SHADER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ);
+        let sanitized = sanitize_compute_barrier2(&b);
+        assert_eq!(sanitized.src_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(sanitized.src_access_mask, vk::AccessFlags2::SHADER_WRITE);
+        assert_eq!(sanitized.dst_stage_mask, vk::PipelineStageFlags2::ALL_COMMANDS);
+        assert_eq!(
+            sanitized.dst_access_mask,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
+        );
     }
 }

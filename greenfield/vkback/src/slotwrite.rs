@@ -103,6 +103,11 @@ impl VulkanBackend {
         self.view_heaps.get(1..)?.iter().find(|&&(s, e)| addr >= s && addr < e).map(|&(s, _)| ((addr - s) >> 5) as u32)
     }
 
+    #[inline(always)]
+    pub(crate) fn has_slot_hooks(&self) -> bool {
+        !self.twins.is_empty() || !self.exact.is_empty() || !self.texback.slots_empty()
+    }
+
     /// A slot read whose words are unchanged (live's cache hit): only precise sync's read set.
     #[inline]
     pub fn slot_read_at(&mut self, addr: u64) {
@@ -110,7 +115,7 @@ impl VulkanBackend {
         if self.precise && !self.direct {
             self.cur_reads.insert(addr);
         }
-        if self.twins.is_empty() && self.exact.is_empty() && self.texback.slots_empty() {
+        if !self.has_slot_hooks() {
             return;
         }
         let Some(index) = self.slot_index(addr) else { return };
@@ -122,12 +127,12 @@ impl VulkanBackend {
     }
 
     /// [`VulkanBackend::slot_read_at`] with a precomputed primary-heap `index`.
-    #[inline]
+    #[inline(always)]
     pub fn slot_read_at_index(&mut self, addr: u64, index: u32) {
         if self.precise && !self.direct {
             self.cur_reads.insert(addr);
         }
-        if self.twins.is_empty() && self.exact.is_empty() && self.texback.slots_empty() {
+        if !self.has_slot_hooks() {
             return;
         }
         if u64::from(index) < SLOT_STRIDES_COUNT && !self.slot_flags.has(index, slotcache::FLAG_HOOK) {

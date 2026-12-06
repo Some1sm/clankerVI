@@ -9,6 +9,7 @@ pub struct Dev {
     pub dev: Device,
     pub queue: vk::Queue,
     pub family: u32,
+    pub compute: Option<(u32, vk::Queue)>,
     pub mem: vk::PhysicalDeviceMemoryProperties,
     pub pool: vk::CommandPool,
     pub name: String,
@@ -66,11 +67,15 @@ impl Dev {
                 .ok_or("no discrete GPU")?;
             let props = instance.get_physical_device_properties(phys);
             let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-            let family = instance
-                .get_physical_device_queue_family_properties(phys)
+            let qfs = instance.get_physical_device_queue_family_properties(phys);
+            let family = qfs
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER))
                 .ok_or("no queue family")? as u32;
+            let compute_qf = qfs
+                .iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                .map(|i| i as u32);
             let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -111,7 +116,10 @@ impl Dev {
             f2 = f2.push_next(&mut mesh);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
             let prio = [1.0f32];
-            let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+            let mut q = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+            if let Some(cf) = compute_qf {
+                q.push(vk::DeviceQueueCreateInfo::default().queue_family_index(cf).queue_priorities(&prio));
+            }
             let mut exts = vec![ash::ext::descriptor_buffer::NAME.as_ptr(), ash::ext::robustness2::NAME.as_ptr(), ash::ext::mesh_shader::NAME.as_ptr()];
             if has_pipe_rob {
                 exts.push(ash::ext::pipeline_robustness::NAME.as_ptr());
@@ -128,6 +136,7 @@ impl Dev {
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;
             let queue = dev.get_device_queue(family, 0);
+            let compute = compute_qf.map(|cf| (cf, dev.get_device_queue(cf, 0)));
             let pool = dev
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
@@ -139,7 +148,7 @@ impl Dev {
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let pipeline_robustness = has_pipe_rob && pipe_rob.pipeline_robustness == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, pipeline_robustness, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, compute, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, pipeline_robustness, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, keep: None })
         }
     }
 
@@ -152,6 +161,7 @@ impl Dev {
             let dev = m.device().clone();
             let phys = m.physical_device();
             let family = m.queue_family();
+            let compute = m.compute_queue();
             let name = instance.get_physical_device_properties(phys).device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let queue = dev.get_device_queue(family, 0);
             let pool = dev
@@ -167,7 +177,7 @@ impl Dev {
             let pipeline_robustness = m.has_pipeline_robustness();
             crate::pipejob::DEPTH_CLIP_EXT.store(m.has_depth_clip_enable(), std::sync::atomic::Ordering::Relaxed);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, pipeline_robustness, mesh_queries: m.has_mesh_queries(), keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, compute, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, pipeline_robustness, mesh_queries: m.has_mesh_queries(), keep: Some(m) })
         }
     }
 
@@ -287,13 +297,44 @@ impl Dev {
 /// it (`umem::Memory::queue_submit`, the port of vkd3d-proton's sparse flush on the queue timeline,
 /// command.c:26335-26385; victory-gpu tiles.rs keeps UpdateTileMappings on the queue for the same reason).
 pub fn submit_on(dev: &Device, queue: vk::Queue, mem: Option<&umem::Memory>, cbs: &[vk::CommandBuffer], signal: Option<(vk::Semaphore, u64)>, fence: vk::Fence) -> ash::prelude::VkResult<()> {
-    let _q = queue_lock();
+    submit_on_with_waits(dev, queue, &QUEUE, mem, cbs, &[], signal, fence)
+}
+
+/// Queue submission on either the graphics or dedicated compute queue with optional cross-queue timeline waits.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_on_with_waits(
+    dev: &Device,
+    queue: vk::Queue,
+    lock: &std::sync::Mutex<()>,
+    mem: Option<&umem::Memory>,
+    cbs: &[vk::CommandBuffer],
+    extra_waits: &[(vk::Semaphore, u64, vk::PipelineStageFlags)],
+    signal: Option<(vk::Semaphore, u64)>,
+    fence: vk::Fence,
+) -> ash::prelude::VkResult<()> {
+    let _q = umem::lockwait::lock(lock).unwrap_or_else(|p| p.into_inner());
     match mem {
-        Some(m) => m.queue_submit(queue, cbs, signal, fence),
+        Some(m) => m.queue_submit_waits(queue, cbs, extra_waits, signal, fence),
         None => {
+            let mut ws = Vec::with_capacity(extra_waits.len());
+            let mut wv = Vec::with_capacity(extra_waits.len());
+            let mut st = Vec::with_capacity(extra_waits.len());
+            for &(s, v, mask) in extra_waits {
+                if s != vk::Semaphore::null() && v > 0 {
+                    ws.push(s);
+                    wv.push(v);
+                    st.push(mask);
+                }
+            }
             let (ss, sv) = match signal { Some((s, v)) => (vec![s], vec![v]), None => (vec![], vec![]) };
-            let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sv);
-            unsafe { dev.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(cbs).signal_semaphores(&ss).push_next(&mut tsi)], fence) }
+            let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+            unsafe {
+                dev.queue_submit(
+                    queue,
+                    &[vk::SubmitInfo::default().command_buffers(cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).signal_semaphores(&ss).push_next(&mut tsi)],
+                    fence,
+                )
+            }
         }
     }
 }
@@ -301,8 +342,20 @@ pub fn submit_on(dev: &Device, queue: vk::Queue, mem: Option<&umem::Memory>, cbs
 /// The device queue is shared by vkback's renderer, its submission thread and umem's copies
 /// (vkback-unix `gpu_run`, title threads): Vulkan wants submissions to one queue serialised.
 static QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Dedicated hardware compute queue lock (`Dev::compute`), separate from graphics `QUEUE`.
+static COMPUTE_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Held while submitting to (or presenting on, or waiting idle for) the device queue.
 pub fn queue_lock() -> std::sync::MutexGuard<'static, ()> {
     umem::lockwait::lock(&QUEUE).unwrap_or_else(|p| p.into_inner())
+}
+
+/// Returns the mutex protecting the graphics device queue (`submit_on_with_waits`).
+pub fn gfx_queue_lock() -> &'static std::sync::Mutex<()> {
+    &QUEUE
+}
+
+/// Returns the mutex protecting the dedicated compute queue (`submit_on_with_waits`).
+pub fn compute_queue_lock() -> &'static std::sync::Mutex<()> {
+    &COMPUTE_QUEUE
 }

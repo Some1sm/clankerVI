@@ -415,6 +415,7 @@ pub struct Memory {
     /// VK_KHR_present_id and VK_KHR_present_wait enabled with their features (full_features, offered).
     present_wait: bool,
     sparse_queue: vk::Queue,
+    compute_queue: Option<(u32, vk::Queue)>,
     /// Binds ordered against the reader's GPU work (`binds`).
     order: binds::Order,
     device_bias: std::sync::atomic::AtomicU64,
@@ -582,14 +583,33 @@ impl Memory {
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
                 .buffer_device_address_capture_replay(capture_replay).timeline_semaphore(true);
             let prio = [1.0f32];
+            let prio2 = [1.0f32, 1.0f32];
             let qfs = instance.get_physical_device_queue_family_properties(pdev);
             // Binds go through their own queue (a compute family if there is one),
             // so they never need the caller's queue.
             let bind_qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                 && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32);
+            let mut compute_sel: Option<(u32, u32)> = None;
             let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
             if let Some(b) = bind_qf {
-                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(&prio));
+                if qfs[b as usize].queue_flags.contains(vk::QueueFlags::COMPUTE) && qfs[b as usize].queue_count >= 2 {
+                    qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(&prio2));
+                    compute_sel = Some((b, 1));
+                } else {
+                    qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(&prio));
+                }
+            }
+            if compute_sel.is_none() {
+                if let Some(c) = qfs
+                    .iter()
+                    .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                    .map(|i| i as u32)
+                {
+                    if c != qf && Some(c) != bind_qf {
+                        qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(&prio));
+                        compute_sel = Some((c, 0));
+                    }
+                }
             }
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
@@ -697,6 +717,7 @@ impl Memory {
                 Some(b) => device.get_device_queue(b, 0),
                 None => return Err(Error::Setup("no queue family for sparse binds".into())),
             };
+            let compute_queue = compute_sel.map(|(f, idx)| (f, device.get_device_queue(f, idx)));
             let order = binds::Order::new(&device)?;
             let mp = instance.get_physical_device_memory_properties(pdev);
             type F = vk::MemoryPropertyFlags;
@@ -715,7 +736,7 @@ impl Memory {
             instance.get_physical_device_properties2(pdev, &mut p2);
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, compute_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(),
             })
@@ -725,6 +746,7 @@ impl Memory {
     pub fn device(&self) -> &ash::Device { &self.device }
     pub fn instance(&self) -> &ash::Instance { &self.instance }
     pub fn queue_family(&self) -> u32 { self.queue_family }
+    pub fn compute_queue(&self) -> Option<(u32, vk::Queue)> { self.compute_queue }
     /// `device address = title address + device_bias()` for every mapped byte (0 until the first window is made).
     pub fn device_bias(&self) -> u64 {
         self.device_bias.load(std::sync::atomic::Ordering::Relaxed)

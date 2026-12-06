@@ -72,7 +72,8 @@ impl VulkanBackend {
             let d = img.desc;
             let (w, h) = (d.width as u32, d.height.max(1));
             let depth3 = if d.dimension == 4 { u32::from(d.depth_or_array) } else { 1 };
-            let ci = vk::ImageCreateInfo::default()
+            let qfs = self.d.compute.filter(|&(cf, _)| cf != self.d.family).map(|(cf, _)| [self.d.family, cf]);
+            let mut ci = vk::ImageCreateInfo::default()
                 .image_type(if d.dimension == 4 { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
                 .format(fmt)
                 .extent(vk::Extent3D { width: w, height: h, depth: depth3 })
@@ -82,6 +83,9 @@ impl VulkanBackend {
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
                 .initial_layout(vk::ImageLayout::UNDEFINED);
+            if let Some(ref pair) = qfs {
+                ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(pair);
+            }
             let mut regions = vec![];
             let mut off = 0u64;
             for layer in 0..img.layers {

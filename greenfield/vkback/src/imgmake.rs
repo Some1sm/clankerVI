@@ -98,6 +98,7 @@ impl VulkanBackend {
         let mut fmt_list = dcc_list
             .filter(|list| !list.is_empty())
             .map(|list| vk::ImageFormatListCreateInfo::default().view_formats(list));
+        let qfs = self.d.compute.filter(|&(cf, _)| cf != self.d.family).map(|(cf, _)| [self.d.family, cf]);
         let mut ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(ty)
@@ -109,6 +110,9 @@ impl VulkanBackend {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if let Some(ref pair) = qfs {
+            ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(pair);
+        }
         if let Some(list) = fmt_list.as_mut() {
             ci = ci.push_next(list);
         }
@@ -252,8 +256,9 @@ impl VulkanBackend {
             self.note("linear texture not in place: the driver offers no image of the exported handle type", || format!("{w}x{h} fmt {fmt:?}"));
             return Ok(None);
         }
+        let qfs = self.d.compute.filter(|&(cf, _)| cf != self.d.family).map(|(cf, _)| [self.d.family, cf]);
         let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default().handle_types(umem::EXPORT);
-        let ci = vk::ImageCreateInfo::default()
+        let mut ci = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .image_type(vk::ImageType::TYPE_2D)
             .format(fmt)
@@ -266,6 +271,9 @@ impl VulkanBackend {
             // An image with external handle types starts UNDEFINED (VUID-VkImageCreateInfo-pNext-01443).
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .push_next(&mut ext_mem);
+        if let Some(ref pair) = qfs {
+            ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(pair);
+        }
         unsafe {
             let Ok(image) = self.d.dev.create_image(&ci, None) else { self.tex_in_place.skips[15] += 1; return Ok(None) };
             let layout = self.d.dev.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 });
@@ -285,14 +293,14 @@ impl VulkanBackend {
             // The contents are the title's, written outside this image: acquired from the external
             // queue family in GENERAL, the layout linear data is in (a transition from UNDEFINED would
             // leave them undefined). No metadata on a linear image, so the driver does no work.
-            let family = self.d.family;
+            let dst_qfi = if qfs.is_some() { vk::QUEUE_FAMILY_IGNORED } else { self.d.family };
             let barrier = self.record_setup(|d, cb| {
                 let b = vk::ImageMemoryBarrier::default()
                     .image(image)
                     .old_layout(vk::ImageLayout::GENERAL)
                     .new_layout(vk::ImageLayout::GENERAL)
                     .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                    .dst_queue_family_index(family)
+                    .dst_queue_family_index(dst_qfi)
                     .dst_access_mask(vk::AccessFlags::MEMORY_READ)
                     .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1));
                 d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);

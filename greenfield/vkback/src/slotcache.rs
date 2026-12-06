@@ -89,9 +89,20 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     }
 
     /// Direct mutable slot access for index `((addr - start) >> 5) as u32` inside `primary_range()`.
-    #[inline]
+    #[inline(always)]
     pub fn primary_slot_mut(&mut self, index: u32) -> Option<&mut T> {
         self.primary.get_mut(index as usize)
+    }
+
+    /// Direct write for a primary-heap slot index inside `primary_range()`. Returns `false` if out of range.
+    #[inline(always)]
+    pub fn set_primary_slot(&mut self, index: u32, value: T) -> bool {
+        if let Some(slot) = self.primary.get_mut(index as usize) {
+            *slot = value;
+            true
+        } else {
+            false
+        }
     }
 
     /// Sets the address range `[start, end)` covered by the direct 32-byte-strided table, migrating

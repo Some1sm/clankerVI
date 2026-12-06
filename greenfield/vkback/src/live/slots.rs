@@ -7,6 +7,7 @@ use super::*;
 impl Live {
     /// The slots the backend did not write as their words say leave the cache (`uncache`); those
     /// nulled by a supersede leave it too and their words are remembered (`stale_words`).
+    #[inline]
     fn forget_slots(&mut self) {
         if self.be.superseded.is_empty() && self.be.uncache.is_empty() {
             return;
@@ -71,6 +72,8 @@ impl Live {
         self.slot_cache.set_primary(ps, pe);
         let tracing = self.trace.is_some();
         let index_slots = self.be.index_slots;
+        let mut has_hooks = self.be.has_slot_hooks();
+        let need_cur_reads = self.be.precise && !self.be.direct;
         let (mut hits, mut not_view, mut written) = (0u64, 0u64, 0u64);
         for r in slots {
             let known_index = if !tracing && r.addr >= ps && r.addr < pe && (r.addr & 31) == 0 {
@@ -79,7 +82,9 @@ impl Live {
                     && *cached == r.words
                 {
                     hits += 1;
-                    self.be.slot_read_at_index(r.addr, index);
+                    if has_hooks || need_cur_reads {
+                        self.be.slot_read_at_index(r.addr, index);
+                    }
                     continue;
                 }
                 Some(index)
@@ -126,7 +131,9 @@ impl Live {
                 && let Some(index) = known_index
                 && r.words[0] != frame::views::VIEW_TAG
             {
-                self.be.slot_read_at_index(r.addr, index);
+                if has_hooks || need_cur_reads {
+                    self.be.slot_read_at_index(r.addr, index);
+                }
                 if self.be.is_slot_non_null(index) {
                     self.be.clear_non_view_slot(index);
                     written += 1;
@@ -145,7 +152,11 @@ impl Live {
                 let _ = writeln!(t, "{line}");
             }
             match known_index {
-                Some(index) => self.be.slot_read_at_index(r.addr, index),
+                Some(index) => {
+                    if has_hooks || need_cur_reads {
+                        self.be.slot_read_at_index(r.addr, index);
+                    }
+                }
                 None => self.be.slot_read_at(r.addr),
             }
             if tracing && self.slot_cache.holds(r.addr, r.words) {
@@ -188,6 +199,7 @@ impl Live {
                 }
             }
             self.be.write_slot_uncounted_at(r.addr, known_index, r.words, resolved);
+            has_hooks = self.be.has_slot_hooks();
             written += 1;
             self.forget_slots();
         }

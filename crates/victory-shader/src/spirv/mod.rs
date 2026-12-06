@@ -25,8 +25,9 @@ pub use graphics::{
     emit_passthrough_fragment_shader, emit_textured_bda_vertex_shader,
 };
 pub use ir_bridge::{
-    CompiledSpirvProgram, SpirvCompileTarget, compile_compute_with_hw_bvh64,
-    try_compile_direct_spirv_compute, try_compile_direct_spirv_compute_vkd3d,
+    CompiledSpirvProgram, DirectVkbackCompute, SpirvCompileTarget, compile_compute_with_hw_bvh64,
+    try_compile_direct_spirv_compute, try_compile_direct_spirv_compute_vkback,
+    try_compile_direct_spirv_compute_vkd3d, try_compile_direct_vkback_container,
 };
 
 use std::collections::HashMap;
@@ -92,9 +93,29 @@ pub struct Vkd3dComputeAbi {
     pub thread_id_vgprs: u8,
 }
 
+/// ABI description for direct SPIR-V 1.6 compute modules compiled for `vkback`'s
+/// 256-byte `PushConstant` block (`layout.rs`: `push_base` words, root VAs, then user data).
+#[derive(Debug, Clone)]
+pub struct VkbackComputeAbi {
+    pub workgroup_size: [u32; 3],
+    /// Word offset of this stage's push block (`shader::push_base_of`).
+    pub push_base_dwords: u32,
+    /// Number of 64-bit raw VA root descriptors placed at `push_base .. push_base + 2 * raw_va_count`.
+    pub raw_va_count: u32,
+    /// Number of 32-bit user-data dwords placed after the root descriptors.
+    pub user_data_dwords: u32,
+    /// Pairs `(sgpr_idx, user_data_dword_idx)` loaded into initial SGPRs.
+    pub sgpr_user_data: Vec<(u8, u32)>,
+    /// System SGPR indices `([tgid_x, tgid_y, tgid_z], tg_size)` from `ComputeIo::system_sgprs()`.
+    pub system_sgprs: ([Option<u8>; 3], Option<u8>),
+    /// Number of initialized thread-ID VGPRs (`v0..thread_id_vgprs`) from `ComputeIo::thread_id_vgprs()`.
+    pub thread_id_vgprs: u8,
+}
+
 enum ComputeInputAbi<'a> {
     StandalonePushConstants,
     Vkd3dDescriptorHeap(&'a Vkd3dComputeAbi),
+    VkbackPushConstants(&'a VkbackComputeAbi),
 }
 
 /// Decodes raw GFX10 machine words and emits a SPIR-V 1.6 compute shader for `victory-vk`.
@@ -120,6 +141,88 @@ pub fn emit_vkd3d_compute_from_words(
         abi.workgroup_size,
         ComputeInputAbi::Vkd3dDescriptorHeap(abi),
     )
+}
+
+/// Decodes raw GFX10 machine words and emits a SPIR-V 1.6 compute shader matching
+/// `vkback`'s `PushConstant` layout (`push_base` + root VAs + user data dwords).
+pub fn emit_vkback_compute_from_words(
+    gfx10_words: &[u32],
+    abi: &VkbackComputeAbi,
+) -> Result<SpirvCompute, ShaderError> {
+    emit_compute_inner(
+        gfx10_words,
+        abi.workgroup_size,
+        ComputeInputAbi::VkbackPushConstants(abi),
+    )
+}
+
+fn init_workgroup_inputs(
+    b: &mut ModuleBuilder,
+    ty_ptr_in_v3u32: Id,
+    system_sgprs: ([Option<u8>; 3], Option<u8>),
+) -> (Option<Id>, Option<Id>, Option<Id>) {
+    let need_wg = system_sgprs.0.iter().any(|o| o.is_some());
+    let wgid = need_wg.then(|| {
+        let v = b.global_variable(ty_ptr_in_v3u32, STORAGE_INPUT);
+        b.decorate(v, DEC_BUILTIN, &[BUILTIN_WORKGROUP_ID]);
+        v
+    });
+    let lid = {
+        let v = b.global_variable(ty_ptr_in_v3u32, STORAGE_INPUT);
+        b.decorate(v, DEC_BUILTIN, &[BUILTIN_LOCAL_INVOCATION_ID]);
+        Some(v)
+    };
+    (None, wgid, lid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn init_compute_reg_vars(
+    b: &mut ModuleBuilder,
+    root_var: Option<Id>,
+    ty_ptr_root_u32: Option<Id>,
+    raw_va_count: u32,
+    user_data_dwords: u32,
+    sgpr_user_data: &[(u8, u32)],
+    system_sgprs: ([Option<u8>; 3], Option<u8>),
+    thread_id_vgprs: u8,
+    var_wgid: Option<Id>,
+    var_lid: Option<Id>,
+    (ty_u32, ty_v3u32, ty_ptr_fn_u32, c_0_u32): (Id, Id, Id, Id),
+    sgpr_vars: &mut HashMap<u8, Id>,
+    vgpr_vars: &mut HashMap<u8, Id>,
+) {
+    if let (Some(root_var), Some(ty_ptr_root_u32)) = (root_var, ty_ptr_root_u32) {
+        for &(sgpr, ud_idx) in sgpr_user_data {
+            if ud_idx < user_data_dwords {
+                let m_idx = b.const_u32(ty_u32, raw_va_count + ud_idx);
+                let ptr = b.access_chain(ty_ptr_root_u32, root_var, &[m_idx]);
+                let val = b.load(ty_u32, ptr);
+                let svar = b.function_variable_init(ty_ptr_fn_u32, c_0_u32);
+                b.store(svar, val);
+                sgpr_vars.insert(sgpr, svar);
+            }
+        }
+    }
+    if let Some(wgid_var) = var_wgid {
+        let wgid_vec = b.load(ty_v3u32, wgid_var);
+        for (comp, maybe_s) in system_sgprs.0.iter().enumerate() {
+            if let Some(s) = *maybe_s {
+                let val = b.composite_extract(ty_u32, wgid_vec, comp as u32);
+                let svar = b.function_variable_init(ty_ptr_fn_u32, c_0_u32);
+                b.store(svar, val);
+                sgpr_vars.insert(s, svar);
+            }
+        }
+    }
+    if let Some(lid_var) = var_lid {
+        let lid_vec = b.load(ty_v3u32, lid_var);
+        for comp in 0..thread_id_vgprs.clamp(1, 3) {
+            let val = b.composite_extract(ty_u32, lid_vec, u32::from(comp));
+            let vvar = b.function_variable_init(ty_ptr_fn_u32, c_0_u32);
+            b.store(vvar, val);
+            vgpr_vars.insert(comp, vvar);
+        }
+    }
 }
 
 fn emit_compute_inner(
@@ -222,14 +325,10 @@ fn emit_compute_inner(
         }
         ComputeInputAbi::Vkd3dDescriptorHeap(vkd3d) => {
             let total = vkd3d.raw_va_count + vkd3d.user_data_dwords;
-            if total > 0 {
+            let (ty_ptr_ubo_u32, var_ubo, push_sz) = if total > 0 {
                 let mut members = Vec::with_capacity(total as usize);
-                for _ in 0..vkd3d.raw_va_count {
-                    members.push(ty_v2u32);
-                }
-                for _ in 0..vkd3d.user_data_dwords {
-                    members.push(ty_u32);
-                }
+                members.resize(vkd3d.raw_va_count as usize, ty_v2u32);
+                members.resize(total as usize, ty_u32);
                 let ty_ubo_struct = b.type_struct(&members);
                 b.decorate(ty_ubo_struct, DEC_BLOCK, &[]);
                 for idx in 0..vkd3d.raw_va_count {
@@ -249,13 +348,43 @@ fn emit_compute_inner(
                 let var_ubo = b.global_variable(ty_ptr_ubo_struct, STORAGE_UNIFORM);
                 b.decorate(var_ubo, DEC_DESCRIPTOR_SET, &[102]);
                 b.decorate(var_ubo, DEC_BINDING, &[0]);
+                (Some(ty_ptr_ubo_u32), Some(var_ubo), base_off + vkd3d.user_data_dwords * 4)
+            } else {
+                (None, None, 0u32)
+            };
+            (None, var_ubo, None, None, ty_ptr_ubo_u32, push_sz)
+        }
+        ComputeInputAbi::VkbackPushConstants(vkback) => {
+            let total = vkback.raw_va_count + vkback.user_data_dwords;
+            let base_bytes = vkback.push_base_dwords * 4;
+            if total > 0 {
+                let mut members = Vec::with_capacity(total as usize);
+                members.resize(vkback.raw_va_count as usize, ty_v2u32);
+                members.resize(total as usize, ty_u32);
+                let ty_pc_struct = b.type_struct(&members);
+                b.decorate(ty_pc_struct, DEC_BLOCK, &[]);
+                for idx in 0..vkback.raw_va_count {
+                    b.member_decorate(ty_pc_struct, idx, DEC_OFFSET, &[base_bytes + idx * 8]);
+                }
+                let ud_base = base_bytes + vkback.raw_va_count * 8;
+                for j in 0..vkback.user_data_dwords {
+                    b.member_decorate(
+                        ty_pc_struct,
+                        vkback.raw_va_count + j,
+                        DEC_OFFSET,
+                        &[ud_base + j * 4],
+                    );
+                }
+                let ty_ptr_pc_struct = b.type_pointer(STORAGE_PUSH_CONSTANT, ty_pc_struct);
+                let ty_ptr_pc_u32 = b.type_pointer(STORAGE_PUSH_CONSTANT, ty_u32);
+                let var_pc = b.global_variable(ty_ptr_pc_struct, STORAGE_PUSH_CONSTANT);
                 (
+                    Some(var_pc),
                     None,
-                    Some(var_ubo),
                     None,
+                    Some(ty_ptr_pc_u32),
                     None,
-                    Some(ty_ptr_ubo_u32),
-                    base_off + vkd3d.user_data_dwords * 4,
+                    ud_base + vkback.user_data_dwords * 4,
                 )
             } else {
                 (None, None, None, None, None, 0u32)
@@ -296,20 +425,8 @@ fn emit_compute_inner(
             };
             (Some(gid), None, lid)
         }
-        ComputeInputAbi::Vkd3dDescriptorHeap(vkd3d) => {
-            let need_wg = vkd3d.system_sgprs.0.iter().any(|o| o.is_some());
-            let wgid = need_wg.then(|| {
-                let v = b.global_variable(ty_ptr_in_v3u32, STORAGE_INPUT);
-                b.decorate(v, DEC_BUILTIN, &[BUILTIN_WORKGROUP_ID]);
-                v
-            });
-            let lid = {
-                let v = b.global_variable(ty_ptr_in_v3u32, STORAGE_INPUT);
-                b.decorate(v, DEC_BUILTIN, &[BUILTIN_LOCAL_INVOCATION_ID]);
-                Some(v)
-            };
-            (None, wgid, lid)
-        }
+        ComputeInputAbi::Vkd3dDescriptorHeap(vkd3d) => init_workgroup_inputs(&mut b, ty_ptr_in_v3u32, vkd3d.system_sgprs),
+        ComputeInputAbi::VkbackPushConstants(vkback) => init_workgroup_inputs(&mut b, ty_ptr_in_v3u32, vkback.system_sgprs),
     };
 
     // Pre-scan structured loops (`target_idx <= i`).
@@ -396,40 +513,36 @@ fn emit_compute_inner(
             b.store(v0_var, gid_x);
             vgpr_vars.insert(0, v0_var);
         }
-        ComputeInputAbi::Vkd3dDescriptorHeap(vkd3d) => {
-            if let (Some(var_ubo), Some(ty_ptr_ubo_u32)) = (var_ubo, ty_ptr_ubo_u32) {
-                for &(sgpr, ud_idx) in &vkd3d.sgpr_user_data {
-                    if ud_idx < vkd3d.user_data_dwords {
-                        let m_idx = b.const_u32(ty_u32, vkd3d.raw_va_count + ud_idx);
-                        let ptr = b.access_chain(ty_ptr_ubo_u32, var_ubo, &[m_idx]);
-                        let val = b.load(ty_u32, ptr);
-                        let svar = b.function_variable_init(ty_ptr_fn_u32, c_0_u32);
-                        b.store(svar, val);
-                        sgpr_vars.insert(sgpr, svar);
-                    }
-                }
-            }
-            if let Some(wgid_var) = var_wgid {
-                let wgid_vec = b.load(ty_v3u32, wgid_var);
-                for (comp, maybe_s) in vkd3d.system_sgprs.0.iter().enumerate() {
-                    if let Some(s) = *maybe_s {
-                        let val = b.composite_extract(ty_u32, wgid_vec, comp as u32);
-                        let svar = b.function_variable_init(ty_ptr_fn_u32, c_0_u32);
-                        b.store(svar, val);
-                        sgpr_vars.insert(s, svar);
-                    }
-                }
-            }
-            if let Some(lid_var) = var_lid {
-                let lid_vec = b.load(ty_v3u32, lid_var);
-                for comp in 0..vkd3d.thread_id_vgprs.clamp(1, 3) {
-                    let val = b.composite_extract(ty_u32, lid_vec, u32::from(comp));
-                    let vvar = b.function_variable_init(ty_ptr_fn_u32, c_0_u32);
-                    b.store(vvar, val);
-                    vgpr_vars.insert(comp, vvar);
-                }
-            }
-        }
+        ComputeInputAbi::Vkd3dDescriptorHeap(vkd3d) => init_compute_reg_vars(
+            &mut b,
+            var_ubo,
+            ty_ptr_ubo_u32,
+            vkd3d.raw_va_count,
+            vkd3d.user_data_dwords,
+            &vkd3d.sgpr_user_data,
+            vkd3d.system_sgprs,
+            vkd3d.thread_id_vgprs,
+            var_wgid,
+            var_lid,
+            (ty_u32, ty_v3u32, ty_ptr_fn_u32, c_0_u32),
+            &mut sgpr_vars,
+            &mut vgpr_vars,
+        ),
+        ComputeInputAbi::VkbackPushConstants(vkback) => init_compute_reg_vars(
+            &mut b,
+            var_pc,
+            ty_ptr_pc_u32,
+            vkback.raw_va_count,
+            vkback.user_data_dwords,
+            &vkback.sgpr_user_data,
+            vkback.system_sgprs,
+            vkback.thread_id_vgprs,
+            var_wgid,
+            var_lid,
+            (ty_u32, ty_v3u32, ty_ptr_fn_u32, c_0_u32),
+            &mut sgpr_vars,
+            &mut vgpr_vars,
+        ),
     }
 
     let mut emitter = Emitter {

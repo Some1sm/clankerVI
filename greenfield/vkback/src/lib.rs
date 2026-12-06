@@ -289,6 +289,15 @@ pub struct VulkanBackend {
     dirty: bool,
     timeline: vk::Semaphore,
     serial: u64,
+    compute_timeline: vk::Semaphore,
+    compute_serial: u64,
+    last_setup_serial: u64,
+    last_compute_seen_setup: u64,
+    queue_kinds: HashMap<u64, u32>,
+    last_submit_queue: HashMap<u64, (bool, u64)>,
+    fence_sync: HashMap<u64, (u64, bool, u64)>,
+    pending_gfx_waits: std::cell::RefCell<Vec<(vk::Semaphore, u64, vk::PipelineStageFlags)>>,
+    pending_compute_waits: Vec<(vk::Semaphore, u64, vk::PipelineStageFlags)>,
     inflight: Vec<(u64, Vec<vk::CommandBuffer>)>,
     samplers: Vec<vk::Sampler>,
     // objects
@@ -478,6 +487,7 @@ pub struct VulkanBackend {
     pub indirects: u64,
     pub lost: bool,
     pub submits: u64,
+    pub async_compute_submits: u64,
     /// User word 0x106 (`USER_DISPATCH_THREADS_X`) of the dispatch being recorded: the threads
     /// along X that run, 0 for all of every group (victory-gpu `host_word`, `dispatch`).
     threads_x: u32,
@@ -608,6 +618,7 @@ pub struct VulkanBackend {
     /// Precise: images drawn to or cleared since the last barrier (D3D12 orders those without barriers).
     att_written: HashSet<u64>,
     clear_att: Option<u64>,
+    copy_dst: Option<u64>,
     /// Precise: descriptor slots read by ops of the current epoch / by the op being set up.
     epoch_reads: fx::FxSet<u64>,
     cur_reads: fx::FxSet<u64>,
@@ -622,10 +633,8 @@ pub struct VulkanBackend {
     /// Direct mode: a draw or dispatch was recorded after the open clamp prologue took its place
     /// (gpu-hints #5 count in `execute_indirect`).
     wrote_after_pro: bool,
-    /// Stages and write accesses of work recorded since the last barrier.
-    since: (vk::PipelineStageFlags2, vk::AccessFlags2),
-    /// Destination stage/access scope accumulated from title barrier groups until `barrier_since`.
-    pending_dst: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    /// Exact per-writer-bucket, per-consumer-stage, and per-resource barrier state (sync.rs).
+    barrier_tracker: sync::BarrierTracker,
     /// Ops recorded in the current epoch body.
     body_ops: u32,
     pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D)>,
@@ -658,6 +667,7 @@ pub struct SyncStats {
     pub merged_draws: u64,
     pub skipped_prologues: u64,
     pub narrow_barriers: u64,
+    pub elided_barriers: u64,
     pub ops: u64,
     /// ExecuteIndirect argument clamps, and the prologue command buffers that hold them (direct mode).
     pub clamps: u64,
@@ -705,6 +715,8 @@ impl VulkanBackend {
             let stage = d.buffer(STAGE_SIZE, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
             let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             let timeline = d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None).map_err(e)?;
+            let mut ctl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            let compute_timeline = d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ctl), None).map_err(e)?;
             // umem's sparse unbinds wait for this timeline at the last value submitted (`dev::submit_on`).
             if let Some(m) = &d.keep {
                 m.set_reader_timeline(timeline); m.reader_reserve(1); // work recorded before the first submission signals 1 (`bump_serial`)
@@ -712,7 +724,12 @@ impl VulkanBackend {
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
-            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() }, d.pool, d.family);
+            let vk = tape::Tape::new(
+                tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() },
+                d.pool,
+                d.family,
+                d.compute.map(|(f, _)| f),
+            );
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
@@ -735,6 +752,15 @@ impl VulkanBackend {
                 dirty: true,
                 timeline,
                 serial: 0,
+                compute_timeline,
+                compute_serial: 0,
+                last_setup_serial: 0,
+                last_compute_seen_setup: 0,
+                queue_kinds: HashMap::new(),
+                last_submit_queue: HashMap::new(),
+                fence_sync: HashMap::new(),
+                pending_gfx_waits: std::cell::RefCell::new(Vec::new()),
+                pending_compute_waits: Vec::new(),
                 inflight: vec![],
                 samplers,
                 images: HashMap::new(),
@@ -843,6 +869,7 @@ impl VulkanBackend {
                 indirects: 0,
                 lost: false,
                 submits: 0,
+                async_compute_submits: 0,
                 qpool: vk::QueryPool::null(),
                 qstats: false,
                 snap: None,
@@ -919,6 +946,7 @@ impl VulkanBackend {
                 after_barrier: false,
                 att_written: HashSet::new(),
                 clear_att: None,
+                copy_dst: None,
                 epoch_reads: Default::default(),
                 cur_reads: Default::default(),
                 conflict: false,
@@ -926,8 +954,7 @@ impl VulkanBackend {
                 epoch_clamps: vec![],
                 clamp_pro: None,
                 wrote_after_pro: false,
-                since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
-                pending_dst: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+                barrier_tracker: Default::default(),
                 body_ops: 0,
                 clear_convert: true,
                 pass_open: None,
@@ -1081,7 +1108,7 @@ impl VulkanBackend {
         self.pending.push(PendingWrite { buf, off, data, len: bytes.len() as u8 });
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_slot_non_null(&self, index: u32) -> bool {
         let i = index as usize;
         let word = i >> 6;
@@ -1091,7 +1118,7 @@ impl VulkanBackend {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn mark_slot_non_null(&mut self, index: u32) {
         let i = index as usize;
         if let Some(w) = self.slot_non_null.get_mut(i >> 6) {
@@ -1282,9 +1309,9 @@ impl VulkanBackend {
         Some(r.chunks_exact(2).map(|p| p[1].saturating_sub(p[0]) as f64).sum::<f64>() * period * 1e-9)
     }
 
-    /// Waits for every submitted batch (timeline semaphore).
+    /// Waits for every submitted batch (both graphics and compute timeline semaphores).
     fn wait_gpu(&mut self) {
-        if self.serial == 0 {
+        if self.serial == 0 && self.compute_serial == 0 {
             return;
         }
         let t0 = crate::tick::Tick::now();
@@ -1295,11 +1322,21 @@ impl VulkanBackend {
     fn wait_gpu_inner(&mut self) {
         self.flush_held();
         self.drain_submits();
-        let sems = [self.timeline];
-        let vals = [self.serial];
-        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
-        if unsafe { self.d.dev.wait_semaphores(&info, u64::MAX) }.is_err() {
-            self.lost = true;
+        let mut sems = Vec::with_capacity(2);
+        let mut vals = Vec::with_capacity(2);
+        if self.serial > 0 {
+            sems.push(self.timeline);
+            vals.push(self.serial);
+        }
+        if self.compute_serial > 0 {
+            sems.push(self.compute_timeline);
+            vals.push(self.compute_serial);
+        }
+        if !sems.is_empty() {
+            let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
+            if unsafe { self.d.dev.wait_semaphores(&info, u64::MAX) }.is_err() {
+                self.lost = true;
+            }
         }
         self.retire();
     }
@@ -1640,6 +1677,51 @@ impl VulkanBackend {
         self.serial
     }
 
+    /// Last `(was_compute, timeline_serial)` submitted on `queue`.
+    pub fn last_queue_submit(&self, queue: u64) -> (bool, u64) {
+        self.last_submit_queue.get(&queue).copied().unwrap_or((false, self.serial))
+    }
+
+    /// Adds a hardware timeline wait onto `dst_queue` if `src` ran on the other queue.
+    pub fn wait_cross_queue(&mut self, dst_queue: u64, src_is_compute: bool, src_serial: u64) {
+        if src_serial == 0 {
+            return;
+        }
+        let dst_compute = self.async_compute_enabled() && self.queue_kinds.get(&dst_queue) == Some(&2);
+        if src_is_compute == dst_compute {
+            return;
+        }
+        if dst_compute {
+            submit::merge_wait(&mut self.pending_compute_waits, self.timeline, src_serial, vk::PipelineStageFlags::ALL_COMMANDS);
+        } else {
+            submit::merge_wait(&mut *self.pending_gfx_waits.borrow_mut(), self.compute_timeline, src_serial, vk::PipelineStageFlags::ALL_COMMANDS);
+        }
+    }
+
+    /// Ensures any in-flight async-compute submission finishes before the next graphics submission.
+    pub fn sync_compute_to_graphics(&mut self) {
+        if self.compute_serial > 0 {
+            submit::merge_wait(
+                &mut *self.pending_gfx_waits.borrow_mut(),
+                self.compute_timeline,
+                self.compute_serial,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+            );
+        }
+    }
+
+    /// Records a D3D12 command queue's type (`0 = DIRECT`, `2 = COMPUTE`).
+    pub fn set_queue_kind(&mut self, queue: u64, kind: u32) {
+        self.queue_kinds.insert(queue, kind);
+    }
+
+    #[inline]
+    fn async_compute_enabled(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| !std::env::var_os("VKB_ASYNC_COMPUTE").is_some_and(|v| v == "0"));
+        on && self.d.compute.is_some()
+    }
+
     /// Latency trace: the timestamp query pool (`VKB_LAT`).
     pub fn lat_init(&mut self) {
         if !lat::on() || self.lat_pool != vk::QueryPool::null() {
@@ -1930,6 +2012,14 @@ impl VulkanBackend {
     /// Live: the last serial the GPU has completed (the timeline's value).
     pub fn completed_serial(&self) -> u64 {
         unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0)
+    }
+
+    /// Live: the last async-compute timeline serial the GPU has completed.
+    pub fn completed_compute_serial(&self) -> u64 {
+        if self.compute_serial == 0 {
+            return 0;
+        }
+        unsafe { self.d.dev.get_semaphore_counter_value(self.compute_timeline) }.unwrap_or(0)
     }
 
     /// Live: forget per-list bookkeeping that would grow without end.
@@ -3294,6 +3384,9 @@ impl Backend for VulkanBackend {
         let t0 = crate::tick::Tick::now();
         let mut body = || {
         match &obj.kind {
+            Kind::Queue { desc_type, .. } => {
+                self.set_queue_kind(obj.id, *desc_type);
+            }
             Kind::DescriptorHeap { kind, count, start, flags } => {
                 // Only shader-visible heaps own slots of the descriptor buffers (all of them share
                 // its index space). A CPU-only heap's slots, written there, landed on the bound
@@ -3430,35 +3523,25 @@ impl Backend for VulkanBackend {
         self.slot_read_at(v.addr);
     }
     fn barrier(&mut self, b: &[frame::d3d::ResBarrier]) {
-        use frame::d3d::ResBarrier as B;
-        // D3D12 states: these bits are write states; any other non-zero state only reads.
-        const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
-        let read_only = |s: u32| s != 0 && s & WRITES == 0;
-        let needed = b.iter().any(|x| match *x {
-            // A split barrier's BEGIN_ONLY half needs no synchronisation; its END_ONLY half does.
-            B::Transition { flags, .. } if flags & 1 != 0 => false,
-            // Read state to read state: no memory hazard and no write to order against.
-            B::Transition { before, after, .. } if read_only(before) && read_only(after) => false,
-            _ => true,
-        });
-        self.sync_stats.title_barriers += 1; self.tlcap_barrier(b);
-        if needed {
-            self.need_barrier = true;
-            let fd = sync::fallback_dst();
-            self.pending_dst.0 |= fd.0;
-            self.pending_dst.1 |= fd.1;
-        } else {
-            self.sync_stats.title_barriers_skipped += 1;
+        self.sync_stats.title_barriers += 1;
+        self.tlcap_barrier(b);
+        match sync::res_barrier_scope(b) {
+            Some(demand) => {
+                self.need_barrier = true;
+                self.barrier_tracker.add_demand(&demand);
+            }
+            None => {
+                self.sync_stats.title_barriers_skipped += 1;
+            }
         }
     }
     fn barrier_groups(&mut self, g: &[frame::d3d::BarrierGroup]) {
         self.tlcap_groups(g);
         self.sync_stats.title_barriers += 1;
-        if sync::narrow_barriers_on() {
-            match sync::d3d_barrier_group_dst(g) {
-                Some((ds, da)) => {
-                    self.pending_dst.0 |= ds;
-                    self.pending_dst.1 |= da;
+        if sync::narrow_dst_on() {
+            match sync::d3d_barrier_group_scope(g) {
+                Some(demand) => {
+                    self.barrier_tracker.add_demand(&demand);
                     self.need_barrier = true;
                 }
                 None => {
@@ -3467,13 +3550,12 @@ impl Backend for VulkanBackend {
             }
         } else {
             self.need_barrier = true;
+            self.barrier_tracker.add_global_fallback();
         }
     }
     fn sync(&mut self, _a: u32, _b: u32, _c: u64, _d: u64) {
         self.need_barrier = true;
-        let fd = sync::fallback_dst();
-        self.pending_dst.0 |= fd.0;
-        self.pending_dst.1 |= fd.1;
+        self.barrier_tracker.add_global_fallback();
         self.tlcap_groups(&[]);
         self.sync_stats.title_syncs += 1;
     }
@@ -3727,6 +3809,7 @@ impl Backend for VulkanBackend {
             self.fail("buffer copy of an unknown buffer", || format!("{dst:#x} <- {src:#x}"));
             return;
         };
+        self.copy_dst = Some(dst);
         self.copy_memory_range(cb, db + dst_offset, sb + src_offset, len);
     }
 
@@ -3757,8 +3840,10 @@ impl Backend for VulkanBackend {
             return;
         }
         let Some(cb) = self.cb else { return };
+        self.copy_dst = Some(dst);
         let cb = self.pre_op(cb, "op: copy");
         if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.buffers.get(&dst), self.buffers.get(&src)) {
+            self.copy_dst = Some(dst);
             self.copy_memory_range(cb, db, sb, dsz.min(ssz));
             return;
         }
@@ -3796,6 +3881,7 @@ impl Backend for VulkanBackend {
         if let (Some(d), Some(s)) = (dst, src) {
             self.twin_copy_use(d.resource, s.resource);
         }
+        self.copy_dst = dst.map(|d| d.resource);
         let cb = self.pre_op(self.cb.unwrap_or(cb), "op: copy");
         let (Some(dst), Some(src)) = (dst, src) else { return };
         // An empty source box copies nothing, in every direction (D3D12; vkd3d-proton
@@ -3900,6 +3986,7 @@ impl Backend for VulkanBackend {
         self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
         let Some(cb) = self.cb else { return };
+        self.copy_dst = Some(dst);
         let cb = self.pre_op(cb, "op: copy");
         let (Some(&d), Some(&s)) = (self.images.get(&dst), self.images.get(&src)) else {
             self.fail("resolve of unknown resources", || format!("{dst:#x} <- {src:#x}"));
@@ -3975,7 +4062,8 @@ impl Backend for VulkanBackend {
             // barrier: a list's commands then depend on nothing another list's recording left
             // behind, which recording lists on several threads needs (perf-spikes.md hand-off 10,
             // cut 1). GPU cost: at most one wider barrier per list (~200 a present), measured there.
-            self.since = (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ);
+            self.barrier_tracker.mark_all_commands_dirty();
+            self.barrier_tracker.add_global_fallback();
             self.inline_epoch(cb);
         }
     }
@@ -4007,7 +4095,34 @@ impl Backend for VulkanBackend {
             }
         }
     }
-    fn submit(&mut self, _queue: Id, lists: &[Id]) {
+    fn signal(&mut self, queue: Id, fence: Id, value: u64) {
+        let (was_compute, sig_serial) = self
+            .last_submit_queue
+            .get(&queue)
+            .copied()
+            .unwrap_or((false, self.serial));
+        self.fence_sync.insert(fence, (value, was_compute, sig_serial));
+    }
+
+    fn wait(&mut self, queue: Id, fence: Id, value: u64) {
+        let Some(&(fval, src_compute, src_serial)) = self.fence_sync.get(&fence) else {
+            return;
+        };
+        if src_serial == 0 || fval < value {
+            return;
+        }
+        let dst_compute = self.async_compute_enabled() && self.queue_kinds.get(&queue) == Some(&2);
+        if src_compute == dst_compute {
+            return;
+        }
+        if dst_compute {
+            submit::merge_wait(&mut self.pending_compute_waits, self.timeline, src_serial, vk::PipelineStageFlags::ALL_COMMANDS);
+        } else {
+            submit::merge_wait(&mut *self.pending_gfx_waits.borrow_mut(), self.compute_timeline, src_serial, vk::PipelineStageFlags::ALL_COMMANDS);
+        }
+    }
+
+    fn submit(&mut self, queue: Id, lists: &[Id]) {
         if self.ended.is_empty() || self.lost {
             return;
         }
@@ -4019,9 +4134,47 @@ impl Backend for VulkanBackend {
         }
         let seq = self.cur_seq;
         if crate::envc!("VKB_TRACE").is_ok() {
-            eprintln!("[submit] lists {:x?}", lists);
+            eprintln!("[submit] queue {queue:#x} lists {:x?}", lists);
+        }
+        let want_compute = self.async_compute_enabled()
+            && self.submitter.is_some()
+            && self.batch
+            && self.queue_kinds.get(&queue) == Some(&2)
+            && setup.is_none()
+            && self.lat_pool == vk::QueryPool::null()
+            && self.vk.can_compute(&cbs);
+        if want_compute {
+            self.compute_serial += 1;
+            let c_serial = self.compute_serial;
+            self.last_submit_queue.insert(queue, (true, c_serial));
+            let (batch, _) = self.vk.take_for(&cbs, c_serial, self.compute_timeline, true);
+            let mut waits = std::mem::take(&mut self.pending_compute_waits);
+            if self.last_setup_serial > self.last_compute_seen_setup {
+                submit::merge_wait(&mut waits, self.timeline, self.last_setup_serial, vk::PipelineStageFlags::ALL_COMMANDS);
+                self.last_compute_seen_setup = self.last_setup_serial;
+            }
+            self.flush_held();
+            let ticket = self.aside_send();
+            if let Some(sub) = &self.submitter {
+                umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner()).pending += 1;
+                if sub.tx.send(submit::Job::ComputeBatch(cbs, c_serial, ticket, batch.into_iter().collect(), waits)).is_err() {
+                    self.held_failed.set(true);
+                }
+            }
+            self.async_compute_submits += 1;
+            self.submits += 1;
+            if self.stage_head > STAGE_SIZE / 2 {
+                self.wait_gpu();
+                self.stage_head = 0;
+            }
+            self.retire();
+            return;
         }
         self.bump_serial();
+        if setup.is_some() {
+            self.last_setup_serial = self.serial;
+        }
+        self.last_submit_queue.insert(queue, (false, self.serial));
         // Taped lists go to the recording threads now; the submission waits for them (tape.rs).
         let tapes = self.vk.take(&cbs, self.serial, self.timeline);
         let r = if self.submitter.is_some() && self.batch {
@@ -4032,10 +4185,11 @@ impl Backend for VulkanBackend {
             Ok(())
         } else {
             self.flush_held();
+            let waits = std::mem::take(&mut *self.pending_gfx_waits.borrow_mut());
             let t0 = crate::tick::Tick::now();
             let mut real = cbs.clone();
             tape::resolve(&mut real, tapes.as_slice());
-            let r = self.d.submit(&real, Some((self.timeline, self.serial)), vk::Fence::null());
+            let r = dev::submit_on_with_waits(&self.d.dev, self.d.queue, dev::gfx_queue_lock(), self.d.keep.as_deref(), &real, &waits, Some((self.timeline, self.serial)), vk::Fence::null());
             self.pf("rec: vkQueueSubmit", t0);
             r
         };
@@ -4114,6 +4268,10 @@ impl Drop for VulkanBackend {
                 let _q = crate::dev::queue_lock();
                 let _ = self.d.dev.queue_wait_idle(self.d.queue);
             }
+            if let Some((_, cq)) = self.d.compute {
+                let _cq = umem::lockwait::lock(crate::dev::compute_queue_lock()).unwrap_or_else(|p| p.into_inner());
+                let _ = self.d.dev.queue_wait_idle(cq);
+            }
             self.vk.shutdown();
             for (_, p) in self.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);
@@ -4172,6 +4330,7 @@ impl Drop for VulkanBackend {
                 m.set_reader_timeline(vk::Semaphore::null());
             }
             self.d.dev.destroy_semaphore(self.timeline, None);
+            self.d.dev.destroy_semaphore(self.compute_timeline, None);
             self.d.dev.destroy_pipeline(self.clamp.0, None);
             self.d.dev.destroy_pipeline_layout(self.clamp.1, None);
             if let Some(b) = self.clamp_rep.take() {

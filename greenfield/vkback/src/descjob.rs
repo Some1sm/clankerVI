@@ -259,6 +259,48 @@ impl Notes {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FastBufDesc {
+    w1_hi: u32,
+    w3: u32,
+}
+
+impl FastBufDesc {
+    /// Probes whether 16-byte buffer descriptors follow `[addr_lo, (addr_hi & 0xffff) | w1_hi, range, w3]`
+    /// across two distinct address/range pairs so direct synthesis is byte-identical to `vkGetDescriptorEXT`.
+    fn probe_from_fn(dsz: u64, mut make: impl FnMut(u64, u64) -> Blob) -> Option<Self> {
+        if dsz != 16 {
+            return None;
+        }
+        let (a1, r1) = (0x0000_1234_5678_9ab0u64, 0x0000_1000u64);
+        let (a2, r2) = (0x0000_0000_2000_0040u64, 0x0012_3450u64);
+        let b1 = make(a1, r1);
+        let b2 = make(a2, r2);
+        if b1.len != 16 || b2.len != 16 {
+            return None;
+        }
+        let word = |b: &Blob, i: usize| u32::from_le_bytes(b.data[i * 4..i * 4 + 4].try_into().unwrap());
+        let check = |addr: u64, range: u64, b: &Blob| {
+            let (w0, w1, w2, w3) = (word(b, 0), word(b, 1), word(b, 2), word(b, 3));
+            (w0 == addr as u32 && (w1 & 0xffff) == ((addr >> 32) as u32 & 0xffff) && w2 == range as u32)
+                .then_some((w1 & !0xffff, w3))
+        };
+        let (hi1, w3_1) = check(a1, r1, &b1)?;
+        let (hi2, w3_2) = check(a2, r2, &b2)?;
+        (hi1 == hi2 && w3_1 == w3_2).then_some(Self { w1_hi: hi1, w3: w3_1 })
+    }
+
+    #[inline]
+    fn synthesize(self, addr: u64, range: u64) -> Blob {
+        let mut out = Blob::new(16);
+        out.data[0..4].copy_from_slice(&(addr as u32).to_le_bytes());
+        out.data[4..8].copy_from_slice(&(((addr >> 32) as u32 & 0xffff) | self.w1_hi).to_le_bytes());
+        out.data[8..12].copy_from_slice(&(range as u32).to_le_bytes());
+        out.data[12..16].copy_from_slice(&self.w3.to_le_bytes());
+        out
+    }
+}
+
 /// What the bytes part needs of the backend: fixed once descriptors are direct.
 pub(crate) struct Ctx {
     /// Mapped pointers of the resource and sampler descriptor buffers and the stride table.
@@ -271,6 +313,8 @@ pub(crate) struct Ctx {
     dbx: ash::ext::descriptor_buffer::Device,
     /// maxStorageBufferRange, maxUniformBufferRange, maxTexelBufferElements.
     lim: [u64; 3],
+    fast_ssbo: Option<FastBufDesc>,
+    fast_ubo: Option<FastBufDesc>,
 }
 
 /// `binding`: 2 UTB, 3 STB, 4/5 SSBO, 6 UBO. `addr` 0 gives the null descriptor.
@@ -295,10 +339,24 @@ pub(crate) fn buf_blob(dbx: &ash::ext::descriptor_buffer::Device, dsz: &[u64; 7]
     out
 }
 
-type Sink<'a> = dyn FnMut(u8, u64, &[u8]) + 'a;
-
 impl Ctx {
-    fn desc(&self, out: &mut Sink, binding: u32, index: u32, blob: &[u8]) {
+    #[inline]
+    fn buf_blob_fast(&self, binding: u32, addr: u64, range: u64, format: vk::Format) -> Blob {
+        if addr != 0 && range > 0 && range <= u64::from(u32::MAX) && format == vk::Format::UNDEFINED {
+            let fast = match binding {
+                4 | 5 => self.fast_ssbo,
+                6 => self.fast_ubo,
+                _ => None,
+            };
+            if let Some(f) = fast {
+                return f.synthesize(addr, range);
+            }
+        }
+        buf_blob(&self.dbx, &self.dsz, binding, addr, range, format)
+    }
+
+    #[inline]
+    fn desc<F: FnMut(u8, u64, &[u8])>(&self, out: &mut F, binding: u32, index: u32, blob: &[u8]) {
         // As `queue_desc`: not past the binding's slots (counted, desccheck.rs).
         if !crate::desccheck::check_slot(binding, index, self.cnt[binding as usize]) {
             return;
@@ -307,6 +365,7 @@ impl Ctx {
     }
 
     /// Into the mapped buffers (direct descriptors only).
+    #[inline]
     fn write(&self, sel: u8, off: u64, bytes: &[u8]) {
         let p = self.ptr[sel as usize];
         if p != 0 {
@@ -315,7 +374,8 @@ impl Ctx {
     }
 
     /// Runs `job`, its bytes going to `out`.
-    pub(crate) fn run(&self, job: &Job, mem: Option<&umem::Memory>, out: &mut Sink, notes: &mut Notes) -> Located {
+    #[inline]
+    pub(crate) fn run<F: FnMut(u8, u64, &[u8])>(&self, job: &Job, mem: Option<&umem::Memory>, out: &mut F, notes: &mut Notes) -> Located {
         match job {
             Job::Bytes { sel, len, off, data } => out(*sel, *off, &data[..*len as usize]),
             &Job::Null { index, mask, stride_entry } => {
@@ -336,7 +396,8 @@ impl Ctx {
         Located::Yes
     }
 
-    fn run_null_stride(out: &mut Sink, index: u32, stride_entry: Option<u32>) {
+    #[inline]
+    fn run_null_stride<F: FnMut(u8, u64, &[u8])>(out: &mut F, index: u32, stride_entry: Option<u32>) {
         if let Some(e) = stride_entry {
             out(2, u64::from(index) * 4, &e.to_le_bytes());
             out(2, VIEW_ADDRESSES + u64::from(index) * 8, &0u64.to_le_bytes());
@@ -344,7 +405,8 @@ impl Ctx {
     }
 
     /// `write_null_slot`'s bytes: null descriptors in the bindings `mask` names.
-    fn null_slot(&self, out: &mut Sink, index: u32, mask: u16) {
+    #[inline]
+    fn null_slot<F: FnMut(u8, u64, &[u8])>(&self, out: &mut F, index: u32, mask: u16) {
         null_bindings(index, mask, |b, slot| {
             let blob = self.null[b as usize];
             self.desc(out, b, slot, &blob);
@@ -353,7 +415,7 @@ impl Ctx {
 
     /// `write_buffer` from `locate_span` on, then `write_twin` and `write_texel` (moved here from
     /// bufview.rs unchanged but for the sink).
-    fn buf_view(&self, j: &BufJob, mem: Option<&umem::Memory>, out: &mut Sink, notes: &mut Notes) -> Located {
+    fn buf_view<F: FnMut(u8, u64, &[u8])>(&self, j: &BufJob, mem: Option<&umem::Memory>, out: &mut F, notes: &mut Notes) -> Located {
         let (index, addr, len) = (j.index, j.addr, j.len);
         crate::maporder::check(addr, len, crate::maporder::DESC);
         let Some(loc) = mem.and_then(|m| m.locate_span(addr as usize, len)) else {
@@ -370,11 +432,11 @@ impl Ctx {
         // UAV the same bytes in bindings 5 and 4 (and its raw twin's, `write_twin`), a CBV a
         // uniform-buffer descriptor plus the storage-buffer one of its raw twin. Bindings 4 and 5
         // are both STORAGE_BUFFER of one size (`dsz`), so their descriptors are the same bytes.
-        let ssbo = buf_blob(&self.dbx, &self.dsz, 4, loc.device_address, range, vk::Format::UNDEFINED);
+        let ssbo = self.buf_blob_fast(4, loc.device_address, range, vk::Format::UNDEFINED);
         if j.cbv {
             // (maxUniformBufferRange may be below the storage limit: its own cut.)
             let urange = self.view_range(notes, index, addr, len, &loc, RangeKind::Uniform).unwrap_or(0);
-            let ubo = if urange == 0 { self.null[6] } else { buf_blob(&self.dbx, &self.dsz, 6, loc.device_address, urange, vk::Format::UNDEFINED) };
+            let ubo = if urange == 0 { self.null[6] } else { self.buf_blob_fast(6, loc.device_address, urange, vk::Format::UNDEFINED) };
             self.desc(out, 6, index, &ubo);
             self.desc(out, 4, index + RAW_TWIN, &ssbo);
         } else if j.kind == 0 {
@@ -397,7 +459,7 @@ impl Ctx {
             if let Some((vf, bytes)) = fmt::dxgi(format, false) {
                 let b = if srv { 2 } else { 3 };
                 let blob = match self.view_range(notes, index, loc.device_address, len, &loc, RangeKind::Texel(bytes)) {
-                    Some(range) => buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf),
+                    Some(range) => self.buf_blob_fast(b, loc.device_address, range, vf),
                     None => self.null[b as usize],
                 };
                 self.desc(out, b, index, &blob);
@@ -594,6 +656,8 @@ impl VulkanBackend {
             return c.clone();
         }
         let l = &self.d.limits;
+        let fast_ssbo = FastBufDesc::probe_from_fn(self.dsz[4], |a, r| buf_blob(&self.dbx, &self.dsz, 4, a, r, vk::Format::UNDEFINED));
+        let fast_ubo = FastBufDesc::probe_from_fn(self.dsz[6], |a, r| buf_blob(&self.dbx, &self.dsz, 6, a, r, vk::Format::UNDEFINED));
         let ctx = Arc::new(Ctx {
             ptr: [self.dbuf0.ptr as usize, self.dbuf1.ptr as usize, self.strides.as_ref().map_or(0, |b| b.ptr as usize)],
             boff: std::array::from_fn(|i| self.boff.get(i).copied().unwrap_or(0)),
@@ -602,6 +666,8 @@ impl VulkanBackend {
             null: self.null_blobs,
             dbx: self.dbx.clone(),
             lim: [u64::from(l.max_storage_buffer_range), u64::from(l.max_uniform_buffer_range), u64::from(l.max_texel_buffer_elements)],
+            fast_ssbo,
+            fast_ubo,
         });
         self.aside.borrow_mut().ctx = Some(ctx.clone());
         ctx
@@ -985,5 +1051,34 @@ mod tests {
         assert_eq!(writes.len(), 2);
         assert_eq!(writes[0], (2, 20, 0x8000_0004u32.to_le_bytes().to_vec()));
         assert_eq!(writes[1], (2, crate::VIEW_ADDRESSES + 40, 0u64.to_le_bytes().to_vec()));
+    }
+
+    #[test]
+    fn fast_buf_desc_probe_validates_and_synthesizes_16_byte_rdna_layout() {
+        let make_rdna_ssbo = |addr: u64, range: u64| {
+            let mut b = Blob::new(16);
+            b.data[0..4].copy_from_slice(&(addr as u32).to_le_bytes());
+            b.data[4..8].copy_from_slice(&(((addr >> 32) as u32 & 0xffff) | 0x0004_0000).to_le_bytes());
+            b.data[8..12].copy_from_slice(&(range as u32).to_le_bytes());
+            b.data[12..16].copy_from_slice(&0x0002_7000u32.to_le_bytes());
+            b
+        };
+        let fast = FastBufDesc::probe_from_fn(16, make_rdna_ssbo).expect("matching 16-byte layout should validate");
+        assert_eq!(fast.w1_hi, 0x0004_0000);
+        assert_eq!(fast.w3, 0x0002_7000);
+        let synth = fast.synthesize(0xdead_beef_1234, 0x4000);
+        let ref_blob = make_rdna_ssbo(0xdead_beef_1234, 0x4000);
+        assert_eq!(&synth.data[..16], &ref_blob.data[..16]);
+
+        // Mismatching layout (e.g. non-16 size or range in another word) must fall back to `None`.
+        assert_eq!(FastBufDesc::probe_from_fn(32, make_rdna_ssbo), None);
+        assert_eq!(
+            FastBufDesc::probe_from_fn(16, |addr, range| {
+                let mut b = make_rdna_ssbo(addr, range);
+                b.data[12..16].copy_from_slice(&(range as u32 ^ 1).to_le_bytes());
+                b
+            }),
+            None
+        );
     }
 }

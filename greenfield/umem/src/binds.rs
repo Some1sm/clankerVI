@@ -349,9 +349,33 @@ impl Memory {
     /// (`reader_submitted`) once the call returned. The single path for every submission that
     /// touches title memory; the caller holds its queue's lock.
     pub fn queue_submit(&self, queue: vk::Queue, cbs: &[vk::CommandBuffer], signal: Option<(vk::Semaphore, u64)>, fence: vk::Fence) -> ash::prelude::VkResult<()> {
-        let w = self.bind_wait();
-        let (ws, wv) = match w { Some((s, v)) => (vec![s], vec![v]), None => (vec![], vec![]) };
-        let st = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
+        self.queue_submit_waits(queue, cbs, &[], signal, fence)
+    }
+
+    /// `queue_submit` with extra cross-queue timeline waits included in the same submission.
+    pub fn queue_submit_waits(
+        &self,
+        queue: vk::Queue,
+        cbs: &[vk::CommandBuffer],
+        extra_waits: &[(vk::Semaphore, u64, vk::PipelineStageFlags)],
+        signal: Option<(vk::Semaphore, u64)>,
+        fence: vk::Fence,
+    ) -> ash::prelude::VkResult<()> {
+        let mut ws = Vec::with_capacity(1 + extra_waits.len());
+        let mut wv = Vec::with_capacity(1 + extra_waits.len());
+        let mut st = Vec::with_capacity(1 + extra_waits.len());
+        if let Some((s, v)) = self.bind_wait() {
+            ws.push(s);
+            wv.push(v);
+            st.push(vk::PipelineStageFlags::ALL_COMMANDS);
+        }
+        for &(s, v, mask) in extra_waits {
+            if s != vk::Semaphore::null() && v > 0 {
+                ws.push(s);
+                wv.push(v);
+                st.push(mask);
+            }
+        }
         let (ss, sv) = match signal { Some((s, v)) => (vec![s], vec![v]), None => (vec![], vec![]) };
         let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
         let si = vk::SubmitInfo::default().command_buffers(cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).signal_semaphores(&ss).push_next(&mut tsi);

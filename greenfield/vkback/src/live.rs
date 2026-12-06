@@ -219,8 +219,8 @@ pub struct Live {
     /// order or by the CPU. vkback has one queue in submission order, so a queue wait for a value
     /// already signalled there is met.
     fence_values: HashMap<u64, u64>,
-    /// Bottom-of-pipe value writes submitted and not yet completed: address -> (value, serial).
-    label_writes: HashMap<u64, (u64, u64)>,
+    /// Bottom-of-pipe value writes submitted and not yet completed: address -> (value, is_compute, serial).
+    label_writes: HashMap<u64, (u64, bool, u64)>,
     /// Holds made, waits passed unmet at a present.
     pub wait_stats: (u64, u64),
     /// While `<VKB_LIVE_SHOT>.trace` exists: every list call of the next frame goes to `<shot>.trace.txt`.
@@ -681,11 +681,20 @@ impl Live {
                         ran.push(l);
                         ran_recs.push(v);
                     }
+                    for v in ran_recs.iter().copied() {
+                        for c in v.iter() {
+                            if let Ok(DecodedCall::WaitValue { address, .. } | DecodedCall::WaitValue64 { address, .. }) = &c.call
+                                && let Some(&(_, src_comp, src_serial)) = self.label_writes.get(address)
+                            {
+                                self.be.wait_cross_queue(this, src_comp, src_serial);
+                            }
+                        }
+                    }
                     self.be.submit(this, &ran);
-                    let serial = self.be.submitted_serial();
+                    let (is_comp, serial) = self.be.last_queue_submit(this);
                     for v in ran_recs {
                         for (a, val) in label_writes_of(v.iter()) {
-                            self.label_writes.insert(a, (val, serial));
+                            self.label_writes.insert(a, (val, is_comp, serial));
                         }
                     }
                 }
@@ -693,6 +702,7 @@ impl Live {
                 crate::lat::ev("execd", seq, self.be.submitted_serial());
             }
             Call::Signal { fence, value } => {
+                self.obj(this, seq);
                 self.obj(*fence, seq);
                 if self.held.get(&this).is_some_and(|h| !h.is_empty()) {
                     self.held.entry(this).or_default().push_back(Held::Signal { fence: *fence, value: *value });
@@ -702,6 +712,7 @@ impl Live {
                 self.release(false);
             }
             Call::Wait { fence, value } => {
+                self.obj(this, seq);
                 self.obj(*fence, seq);
                 self.be.wait(this, *fence, *value);
                 // victory-gpu `queue::wait`: what the queue is given next is held until the fence
@@ -731,6 +742,7 @@ impl Live {
                 crate::lat::ev("present", self.stats.presents + 1, 0);
                 // The presenter's blit and vkQueuePresent follow the frame's work on the submission
                 // thread (`queue_call`); the renderer does not wait for it.
+                self.be.sync_compute_to_graphics();
                 self.be.flush_held();
                 self.stats.presents += 1;
                 for &r in resources {
@@ -822,13 +834,13 @@ impl Live {
     }
 
     /// Whether a value wait is met: by memory, or by a bottom-of-pipe write submitted before it
-    /// that the GPU has not completed yet (vkback runs one queue in submission order).
-    fn value_met(&self, w: &ValueWait, done: u64) -> bool {
+    /// that the GPU has not completed yet on its queue.
+    fn value_met(&self, w: &ValueWait, done_gfx: u64, done_comp: u64) -> bool {
         if w.address == 0 {
             return true;
         }
-        if let Some(&(v, serial)) = self.label_writes.get(&w.address)
-            && serial > done && w.holds_for(v)
+        if let Some(&(v, is_comp, serial)) = self.label_writes.get(&w.address)
+            && serial > (if is_comp { done_comp } else { done_gfx }) && w.holds_for(v)
         {
             return true;
         }
@@ -849,7 +861,8 @@ impl Live {
     /// Whether any of the lists has a value wait not met at its place (writes earlier in the
     /// submission count, as they run before it).
     fn lists_wait(&self, lists: &[Option<Arc<Vec<Rec>>>]) -> bool {
-        let done = self.be.completed_serial();
+        let done_gfx = self.be.completed_serial();
+        let done_comp = self.be.completed_compute_serial();
         let mut local: HashMap<u64, u64> = HashMap::new();
         for c in lists.iter().flatten().flat_map(|v| v.iter()) {
             match &c.call {
@@ -865,7 +878,7 @@ impl Live {
                     if local.get(address).is_some_and(|&v| w.holds_for(v)) {
                         continue;
                     }
-                    if !self.value_met(&w, done) {
+                    if !self.value_met(&w, done_gfx, done_comp) {
                         return true;
                     }
                 }
@@ -893,14 +906,15 @@ impl Live {
                         moved = true;
                         continue;
                     }
-                    let done = self.be.completed_serial();
+                    let done_gfx = self.be.completed_serial();
+                    let done_comp = self.be.completed_compute_serial();
                     let ready = match self.held.get(&q).and_then(|h| h.front()) {
                         None => break,
                         Some(Held::Part { gate, .. }) => {
                             let gate = gate.clone();
                             let mut met = true;
                             for w in &gate {
-                                if !self.value_met(w, done) {
+                                if !self.value_met(w, done_gfx, done_comp) {
                                     met = false;
                                     break;
                                 }
@@ -923,17 +937,30 @@ impl Live {
                     }
                     moved = true;
                     match self.held.get_mut(&q).and_then(|h| h.pop_front()) {
-                        Some(Held::Part { list, src, cut, .. }) => {
+                        Some(Held::Part { list, src, cut, gate }) => {
+                            for w in &gate {
+                                if let Some(&(_, src_comp, src_serial)) = self.label_writes.get(&w.address) {
+                                    self.be.wait_cross_queue(q, src_comp, src_serial);
+                                }
+                            }
                             self.run_list(list, &src, cut.picks());
                             self.stats.lists_run += 1;
+                            for (i, _) in cut.picks() {
+                                if let Ok(DecodedCall::WaitValue { address, .. } | DecodedCall::WaitValue64 { address, .. }) = &src[i].call
+                                    && let Some(&(_, src_comp, src_serial)) = self.label_writes.get(address)
+                                {
+                                    self.be.wait_cross_queue(q, src_comp, src_serial);
+                                }
+                            }
                             self.be.submit(q, &[list]);
-                            let serial = self.be.submitted_serial();
+                            let (is_comp, serial) = self.be.last_queue_submit(q);
                             for (a, v) in label_writes_of(cut.picks().map(|(i, _)| &src[i])) {
-                                self.label_writes.insert(a, (v, serial));
+                                self.label_writes.insert(a, (v, is_comp, serial));
                             }
                         }
                         Some(Held::Signal { fence, value }) => self.signal_now(q, fence, value),
-                        Some(Held::Wait { .. }) | Some(Held::Remap { .. }) | None => {}
+                        Some(Held::Wait { fence, value }) => self.be.wait(q, fence, value),
+                        Some(Held::Remap { .. }) | None => {}
                     }
                 }
             }

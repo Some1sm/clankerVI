@@ -42,6 +42,8 @@ pub struct Mem {
     pub made: AtomicU64,
     pub code_db: AtomicU64,
     pub code_mem: AtomicU64,
+    pub direct_hits: AtomicU64,
+    pub direct_fallbacks: AtomicU64,
 }
 
 impl Mem {
@@ -453,23 +455,6 @@ impl Tools {
         let (tin, tout) = (dir.join("in"), dir.join("out"));
         std::fs::create_dir_all(&tin).unwrap();
         let mut stage_of: FxMap<&str, &str> = FxMap::default();
-        for (stage, hash) in &todo {
-            if let Ok(c) = self.container(stage, hash)
-                && std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c).is_ok()
-            {
-                stage_of.insert(hash, stage);
-            }
-        }
-        let _ = Command::new(&self.translate_dir).arg(&tin).arg(&tout).output();
-        // (dir, hash) of every translated shader
-        let mut found = vec![];
-        for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
-            for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
-                if let Some(h) = f.file_name().to_string_lossy().strip_suffix(".dxil") {
-                    found.push((d.path(), h.to_owned()));
-                }
-            }
-        }
         let next = std::sync::atomic::AtomicUsize::new(0);
         let ok = std::sync::atomic::AtomicUsize::new(0);
         let waiting: Mutex<Vec<Write>> = Mutex::new(vec![]);
@@ -479,6 +464,43 @@ impl Tools {
             }
             Err(e) => db_error(&e),
         };
+        let push_write = |w: Write| {
+            let batch = {
+                let mut q = lk(&waiting);
+                q.push(w);
+                if q.len() >= 16 { std::mem::take(&mut *q) } else { vec![] }
+            };
+            if !batch.is_empty() {
+                write(batch);
+            }
+        };
+        for (stage, hash) in &todo {
+            if let Ok(c) = self.container(stage, hash) {
+                if let Some(made) = self.try_direct_compute(stage, &c) {
+                    push_write(Write::Shader {
+                        hash: hash.clone(),
+                        base: push_base_of(stage),
+                        meta: made.meta,
+                        spirv: Arc::new(made.spirv),
+                        dxil: None,
+                    });
+                } else if std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c).is_ok() {
+                    stage_of.insert(hash, stage);
+                }
+            }
+        }
+        if !stage_of.is_empty() {
+            let _ = Command::new(&self.translate_dir).arg(&tin).arg(&tout).output();
+        }
+        // (dir, hash) of every translated shader
+        let mut found = vec![];
+        for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                if let Some(h) = f.file_name().to_string_lossy().strip_suffix(".dxil") {
+                    found.push((d.path(), h.to_owned()));
+                }
+            }
+        }
         std::thread::scope(|sc| {
             for _ in 0..8 {
                 sc.spawn(|| loop {
@@ -494,14 +516,7 @@ impl Tools {
                     let made = self.probe_one((stage, hash, base), d, meta, &container, &spv);
                     let _ = std::fs::remove_file(&spv);
                     let Ok(made) = made else { continue };
-                    let batch = {
-                        let mut w = lk(&waiting);
-                        w.push(Write::Shader { hash: hash.clone(), base, meta: made.meta, spirv: Arc::new(made.spirv), dxil: made.dxil });
-                        if w.len() >= 16 { std::mem::take(&mut *w) } else { vec![] }
-                    };
-                    if !batch.is_empty() {
-                        write(batch);
-                    }
+                    push_write(Write::Shader { hash: hash.clone(), base, meta: made.meta, spirv: Arc::new(made.spirv), dxil: made.dxil });
                 });
             }
         });
@@ -540,8 +555,44 @@ impl Tools {
         found.ok_or_else(|| format!("victory-shader failed on {name}: {}", std::fs::read_to_string(tmp_out.join("failures.tsv")).unwrap_or_default()))
     }
 
+    /// Attempts direct RDNA 2 -> SPIR-V 1.6 compilation inside `vkback` for self-contained compute
+    /// shaders, bypassing DXIL lowering and `dxil-spirv`.
+    fn try_direct_compute(&self, stage: &str, container: &[u8]) -> Option<Made> {
+        if !direct_spirv_on() || !(stage == "compute" || stage == "CS") {
+            return None;
+        }
+        let Some(direct) = victory_shader::spirv::try_compile_direct_vkback_container(container, push_base_of(stage)) else {
+            self.mem.direct_fallbacks.fetch_add(1, Relaxed);
+            return None;
+        };
+        if spirv_words(&direct.spirv_bytes).is_err() {
+            self.mem.direct_fallbacks.fetch_add(1, Relaxed);
+            return None;
+        }
+        let w = if direct.wave64 { 64u32 } else { 32u32 };
+        let meta = serde_json::json!({
+            "stage": "CS",
+            "user_data": direct.user_data,
+            "user_dwords": direct.user_dwords,
+            "root_cbvs": [],
+            "root_srvs": [],
+            "root_uavs": [],
+            "root_indexed_views": [],
+            "static_samplers": 0,
+            "samplers": [],
+            "threads": direct.threads,
+            "waves": { "wave": [w, w, w], "hwave": [0, 0] },
+            "direct_spirv": true,
+        });
+        self.mem.direct_hits.fetch_add(1, Relaxed);
+        Some(Made { meta: serde_json::to_vec(&meta).unwrap(), spirv: direct.spirv_bytes, dxil: None })
+    }
+
     fn make_in(&self, stage: &str, hash: &str, dir: &Path) -> Result<Made, String> {
         let container = self.container(stage, hash)?;
+        if let Some(direct) = self.try_direct_compute(stage, &container) {
+            return Ok(direct);
+        }
         let out = self.translate_one(stage, hash, dir, &container)?;
         let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join(format!("{hash}.meta.json"))).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         self.probe_one((stage, hash, push_base_of(stage)), &out, meta, &container, &dir.join("out.spv"))
@@ -586,13 +637,15 @@ impl Tools {
             (n, first) => format!("; database reads failed {n} (first: {})", first.map_or("?", String::as_str)),
         };
         format!(
-            "shader db {}: {} interfaces read at the start, {} looked up, {} shaders translated in this run; makers read SPIR-V {} from the database, {} from memory; not written yet {unwritten} shaders, {containers} containers{errors}; {}",
+            "shader db {}: {} interfaces read at the start, {} looked up, {} shaders translated in this run; makers read SPIR-V {} from the database, {} from memory; not written yet {unwritten} shaders, {containers} containers; direct SPIR-V {} hits/{} fallbacks{errors}; {}",
             self.db.file_name().unwrap_or_default().to_string_lossy(),
             m.preloaded.load(Relaxed),
             m.looked_up.load(Relaxed),
             m.made.load(Relaxed),
             m.code_db.load(Relaxed),
             m.code_mem.load(Relaxed),
+            m.direct_hits.load(Relaxed),
+            m.direct_fallbacks.load(Relaxed),
             self.writer.as_ref().map_or_else(|| "written in place".into(), |w| w.report())
         )
     }

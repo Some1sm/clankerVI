@@ -49,7 +49,10 @@ impl VulkanBackend {
     /// view its buffer range's start. Before, such a view fell to the texture path with resource 0:
     /// a null image view and address 0, so the programs walked title address 0.
     pub(crate) fn write_structure_view(&mut self, index: u32, slot_addr: u64, at: u64, words: &[u32]) {
-        self.view_addr.insert(slot_addr, at);
+        let (ps, pe) = self.primary_view_heap;
+        if !(slot_addr >= ps && slot_addr < pe && slot_addr.is_multiple_of(32) && self.view_addr.set_primary_slot(index, at)) {
+            self.view_addr.insert(slot_addr, at);
+        }
         let st = self.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
         if let Some(st) = st {
             // The entries `slot_reset` owed are these.
@@ -77,12 +80,17 @@ impl VulkanBackend {
     /// was collected.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer(&mut self, index: u32, slot_addr: u64, kind: u32, addr: u64, len: u64, entry: u32, cbv: bool, twin: bool, texel: Option<(bool, u32)>, now: bool) -> bool {
-        if let Some(c) = crate::envc!("VKB_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        static COVER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        if let Some(c) = *COVER
+            .get_or_init(|| crate::envc!("VKB_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()))
             && !cbv && addr <= c && c < addr + len
         {
             eprintln!("[cover] {} view slot {index} {addr:#x}+{len:#x} covers {c:#x} (pipeline {:#x})", if kind == 0 { "SRV" } else { "UAV" }, self.rec.cur_pipeline);
         }
-        self.view_addr.insert(slot_addr, addr);
+        let (ps, pe) = self.primary_view_heap;
+        if !(slot_addr >= ps && slot_addr < pe && slot_addr.is_multiple_of(32) && self.view_addr.set_primary_slot(index, addr)) {
+            self.view_addr.insert(slot_addr, addr);
+        }
         // The stride table first: a slot that ends up null below must not keep the previous view's
         // entry (vk18: a null CBV kept 0x80000008, sending its reads down the typed-buffer path).
         // victory-gpu `write_view_address`: a buffer view's title address (where it begins), 0 for a

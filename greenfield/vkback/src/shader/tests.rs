@@ -319,3 +319,32 @@ fn no_fingerprint_no_cache_folder() {
     assert!(cache_folder(&ok, &d.join("missing")).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn direct_spirv_compute_validates_and_falls_back_cleanly() {
+    let fma = victory_shader::spirv::sample_fma_gfx10_words();
+    let code: Vec<u8> = fma.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let abi = victory_shader::spirv::VkbackComputeAbi {
+        workgroup_size: [64, 1, 1],
+        push_base_dwords: push_base_of("compute"),
+        raw_va_count: 2,
+        user_data_dwords: 4,
+        sgpr_user_data: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
+        system_sgprs: ([Some(4), None, None], None),
+        thread_id_vgprs: 1,
+    };
+    let bytes = victory_shader::spirv::try_compile_direct_spirv_compute_vkback(&code, &abi).expect("direct vkback spirv");
+    let words = spirv_words(&bytes).expect("spirv_words accepts direct SPIR-V");
+    assert_eq!(words[0], SPIRV_MAGIC);
+
+    // Non-DXBC compute container increments direct_fallbacks and falls back to translate-dir + probe.
+    let (d, translate_dir, probe) = fake_tools("direct_fb");
+    let tools = Tools::live(None, d.join("run").join("tr-test.sqlite"), translate_dir, probe);
+    crate::shaderstore::write_created(&tools, false, vec![("compute".into(), b"not-dxbc-compute".to_vec())], None);
+    let hash = crate::shaderstore::hex(&crate::shaderstore::hash16(b"not-dxbc-compute"));
+    assert_eq!(settled(|| tools.obtain("compute", &hash)).unwrap().user_dwords, 16);
+    assert_eq!(tools.mem.direct_hits.load(Relaxed), 0);
+    assert_eq!(tools.mem.direct_fallbacks.load(Relaxed), 1);
+    assert!(tools.report().contains("direct SPIR-V 0 hits/1 fallbacks"), "{}", tools.report());
+    let _ = std::fs::remove_dir_all(&d);
+}
