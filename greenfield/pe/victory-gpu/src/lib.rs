@@ -54,6 +54,9 @@ pub fn hotkey(vk: u8) {
     let _ = vk;
 }
 
+/// Panel toggle hook called by shared `gameinput::mouse` on F1; no-op in `vkback` standalone.
+pub fn toggle_panel(_shift: bool) {}
+
 /// victory-hle: the title made its top-level window `hwnd`; vkback presents into it.
 pub fn title_window_made(hwnd: usize) {
     #[cfg(windows)]
@@ -61,6 +64,7 @@ pub fn title_window_made(hwnd: usize) {
     #[cfg(not(windows))]
     let _ = hwnd;
 }
+pub use frame::frames_begun;
 pub mod query;
 pub mod queue;
 pub mod resource;

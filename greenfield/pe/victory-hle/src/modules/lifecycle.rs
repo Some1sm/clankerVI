@@ -260,6 +260,7 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    super::gameinput::mouse::install(hwnd);
 }
 
 extern "system" fn window_proc(
@@ -268,6 +269,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = super::gameinput::mouse::window_message(hwnd, message, wparam, lparam) {
+        return result;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -282,6 +286,14 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    if message == wm::WM_SETCURSOR
+        && (lparam as u32 & 0xFFFF) == wm::HTCLIENT
+        && super::gameinput::cursor_locked()
+    {
+        // SAFETY: hides the cursor only inside our client area on the UI thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {

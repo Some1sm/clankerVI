@@ -80,6 +80,7 @@ pub fn run(
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
+    victory_loader::keyboard_events::start(image.base());
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
@@ -249,6 +250,21 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+    }
+    #[cfg(windows)]
+    if std::env::var_os("VICTORY_PROMPTS").is_none_or(|v| v != "0") {
+        if let Some(build) = victory_game::identify(&hash) {
+            if std::env::var("VICTORY_KBM_PC").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+                victory_game::prompts::use_pc_kbm_keys();
+            }
+            // SAFETY: `image` is the mapped build `build` identifies and no title thread runs yet.
+            match unsafe { victory_game::prompts::hook::install(&image, build.key_prompts) } {
+                Ok(()) => println!("prompts        keyboard keys: hook placed"),
+                Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+            }
+        } else {
+            println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        }
     }
     // The title's 16-bit range allocator: serialize +0xbc0380 and reject
     // 0xffff in is_free_node (+0xad52e2). Fixes long-session hang (+0x2215c35)

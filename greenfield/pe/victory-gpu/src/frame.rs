@@ -69,6 +69,23 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static BEGUN_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// `hook` runs each time a frame begins, on the title's thread, before the
+/// title goes on: input wakes its poll with it so mouse look's delta is fresh.
+pub fn on_begun(hook: fn()) {
+    let _ = BEGUN_HOOK.set(hook);
+}
+
+/// Frames begun so far (for `gameinput` mouse look pacing).
+pub fn frames_begun() -> u64 {
+    FRAME.load(Ordering::Relaxed)
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn scripted_world() -> Option<std::time::Duration> {
+    None
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -196,6 +213,9 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(hook) = BEGUN_HOOK.get() {
+            hook();
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
