@@ -130,7 +130,7 @@ def build_command(cfg: LauncherConfig) -> list[str]:
     if cfg.vram_room_mb != "Auto":
         cmd.extend(["--more", f"VICTORY_VRAM_ROOM_MB={cfg.vram_room_mb}"])
     if cfg.backend.startswith("Vulkan"):
-        cmd.extend(["--more", "VICTORY_BACKEND=vulkan"])
+        cmd.append("--vkback")
     cmd.extend(["--more", f"VICTORY_FRAME_INTERVAL_MS={FPS_CAP_MAP.get(cfg.fps_cap, '0')}"])
     if cfg.fsr or cfg.fg:
         cmd.extend(["--more", f"VICTORY_FFX_SCALE={FSR_SCALE_MAP.get(cfg.fsr_scale, '0.50')}"])

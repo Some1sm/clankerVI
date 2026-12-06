@@ -5207,7 +5207,7 @@ impl<'a> Lower<'a> {
     /// `PhysicalStorageBuffer64` GPU virtual address using `USER_MEMORY_CARD` (`0x108`), ensuring
     /// `n` consecutive 32-bit words stay strictly within `[start_node << 6, (start_node + count_nodes) << 6)`.
     fn bda_address(&mut self, lo: V, hi: V, n: u8) -> (V, V, V) {
-        use super::shader::USER_MEMORY_CARD;
+        use super::shader::{TITLE_ADDRESS_BITS, USER_MEMORY_CARD};
         let card_lo = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 0);
         let card_hi = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 1);
         let start_node = self.host_word(RootType::Other(USER_MEMORY_CARD), 0, 2);
@@ -5218,35 +5218,47 @@ impl<'a> Lower<'a> {
         let k0 = self.s.m.i32(0);
         let k3 = self.s.m.i32(3);
         let kff = self.s.m.i32(0xff);
-        let k6_64 = self.s.m.int_const(i64t, 6);
         let k8_64 = self.s.m.int_const(i64t, 8);
+        let k16_64 = self.s.m.int_const(i64t, 16);
         let k32_64 = self.s.m.int_const(i64t, 32);
         let k40_64 = self.s.m.int_const(i64t, 40);
-        let tail_64 = self.s.m.int_const(i64t, i64::from(n.saturating_sub(1)) * 4);
 
         let addr64 = self.join64(lo, hi);
-        let start_node_64 = self.s.m.cast(c, Cast::ZExt, start_node, i64t);
-        let start64 = self.s.m.bin(c, Bin::Shl, start_node_64, k6_64);
-        let count_nodes_64 = self.s.m.cast(c, Cast::ZExt, count_nodes, i64t);
-        let len64 = self.s.m.bin(c, Bin::Shl, count_nodes_64, k6_64);
-        let rel = self.s.m.bin(c, Bin::Sub, addr64, start64);
-        let max_rel = self.s.m.bin(c, Bin::Sub, len64, tail_64);
         let has_card = self.s.m.cmp(c, pred::NE, count_nodes, k0);
-        let ge_start = self.s.m.cmp(c, pred::IUGE, addr64, start64);
-        let lt_len = self.s.m.cmp(c, pred::IULT, rel, max_rel);
         let align_bits = self.s.m.bin(c, Bin::And, lo, k3);
         let aligned = self.s.m.cmp(c, pred::EQ, align_bits, k0);
 
-        let in_card = self.s.m.bin(c, Bin::And, has_card, ge_start);
-        let in_card = self.s.m.bin(c, Bin::And, in_card, lt_len);
-        let mut in_card = self.s.m.bin(c, Bin::And, in_card, aligned);
-        if n > 1 {
-            let k64k_mask = self.s.m.i32(0xFFFF);
-            let within_page = self.s.m.bin(c, Bin::And, lo, k64k_mask);
-            let page_limit = self.s.m.i32(0x1_0000 - u32::from(n) * 4);
-            let same_page = self.s.m.cmp(c, pred::IULE, within_page, page_limit);
-            in_card = self.s.m.bin(c, Bin::And, in_card, same_page);
-        }
+        let (in_card, rel) = if host_vkback() {
+            // `umem::Memory::title_window()` maps `[0, 1 << TITLE_ADDRESS_BITS)` (`start_node == 0`)
+            // into one contiguous sparse window, so 32-bit `hi < 32` replaces all 64-bit bounds & page checks.
+            let hi_limit = self.s.m.i32(1u32 << (TITLE_ADDRESS_BITS - 32));
+            let hi_ok = self.s.m.cmp(c, pred::IULT, hi, hi_limit);
+            let in_c = self.s.m.bin(c, Bin::And, has_card, hi_ok);
+            let in_c = self.s.m.bin(c, Bin::And, in_c, aligned);
+            (in_c, addr64)
+        } else {
+            let k6_64 = self.s.m.int_const(i64t, 6);
+            let tail_64 = self.s.m.int_const(i64t, i64::from(n.saturating_sub(1)) * 4);
+            let start_node_64 = self.s.m.cast(c, Cast::ZExt, start_node, i64t);
+            let start64 = self.s.m.bin(c, Bin::Shl, start_node_64, k6_64);
+            let count_nodes_64 = self.s.m.cast(c, Cast::ZExt, count_nodes, i64t);
+            let len64 = self.s.m.bin(c, Bin::Shl, count_nodes_64, k6_64);
+            let rel = self.s.m.bin(c, Bin::Sub, addr64, start64);
+            let max_rel = self.s.m.bin(c, Bin::Sub, len64, tail_64);
+            let ge_start = self.s.m.cmp(c, pred::IUGE, addr64, start64);
+            let lt_len = self.s.m.cmp(c, pred::IULT, rel, max_rel);
+            let in_c = self.s.m.bin(c, Bin::And, has_card, ge_start);
+            let in_c = self.s.m.bin(c, Bin::And, in_c, lt_len);
+            let mut in_c = self.s.m.bin(c, Bin::And, in_c, aligned);
+            if n > 1 {
+                let k64k_mask = self.s.m.i32(0xFFFF);
+                let within_page = self.s.m.bin(c, Bin::And, lo, k64k_mask);
+                let page_limit = self.s.m.i32(0x1_0000 - u32::from(n) * 4);
+                let same_page = self.s.m.cmp(c, pred::IULE, within_page, page_limit);
+                in_c = self.s.m.bin(c, Bin::And, in_c, same_page);
+            }
+            (in_c, rel)
+        };
 
         let card_lo_64 = self.s.m.cast(c, Cast::ZExt, card_lo, i64t);
         let card_lo_part = self.s.m.bin(c, Bin::Shl, card_lo_64, k8_64);
@@ -5254,6 +5266,10 @@ impl<'a> Lower<'a> {
         let card_hi_64 = self.s.m.cast(c, Cast::ZExt, card_hi_byte, i64t);
         let card_hi_part = self.s.m.bin(c, Bin::Shl, card_hi_64, k40_64);
         let card_base = self.s.m.bin(c, Bin::Or, card_lo_part, card_hi_part);
+        // Sign-extend bit 47 into bits 48..63 so RADV's `AMDGPU_VA_RANGE_HIGH`
+        // (e.g. `umem` `title_window` at `0xffff_e000_0000_0000`) produces canonical 64-bit BDA.
+        let card_shl = self.s.m.bin(c, Bin::Shl, card_base, k16_64);
+        let card_base = self.s.m.bin(c, Bin::AShr, card_shl, k16_64);
         let gpu_va = self.s.m.bin(c, Bin::Add, card_base, rel);
         let va_lo = self.s.m.cast(c, Cast::Trunc, gpu_va, i32t);
         let gpu_va_hi = self.s.m.bin(c, Bin::LShr, gpu_va, k32_64);

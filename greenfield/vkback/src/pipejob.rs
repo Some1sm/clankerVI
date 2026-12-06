@@ -216,10 +216,12 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
             sci.push(ci);
         }
         let r = match &job.gfx {
-            Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses),
+            Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses, job.no_robust_ssbo),
             None => {
                 let mut rob = job.no_robust_ssbo.then(|| {
-                    vk::PipelineRobustnessCreateInfoEXT::default().storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+                    vk::PipelineRobustnessCreateInfoEXT::default()
+                        .storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+                        .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
                 });
                 let mut ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stage(sci[0]).layout(job.layout);
                 if let Some(rob) = rob.as_mut() {
@@ -278,7 +280,7 @@ pub(crate) fn depth_clip(clip: bool, ext: bool) -> (bool, Option<vk::PipelineRas
     }
 }
 
-fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses) -> Result<vk::Pipeline, String> {
+fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses, no_robust: bool) -> Result<vk::Pipeline, String> {
     use crate::fmt;
     let g = &gx.g;
     let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&gx.vbinds).vertex_attribute_descriptions(&gx.vattrs);
@@ -415,7 +417,15 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     if !is_mesh {
         ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
     }
-    let ci = ci.viewport_state(&vp).rasterization_state(&rs).multisample_state(&ms).depth_stencil_state(&ds).color_blend_state(&cb).dynamic_state(&dy).layout(layout).push_next(&mut ri);
+    let mut rob = no_robust.then(|| {
+        vk::PipelineRobustnessCreateInfoEXT::default()
+            .storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+            .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+    });
+    let mut ci = ci.viewport_state(&vp).rasterization_state(&rs).multisample_state(&ms).depth_stencil_state(&ds).color_blend_state(&cb).dynamic_state(&dy).layout(layout).push_next(&mut ri);
+    if let Some(rob) = rob.as_mut() {
+        ci = ci.push_next(rob);
+    }
     unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }.map(|p| p[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))
 }
 

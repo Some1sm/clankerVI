@@ -2373,10 +2373,8 @@ impl VulkanBackend {
             }
             pipejob::Gfx { g, vbinds, vattrs }
         });
-        let no_robust_ssbo = info.graphics.is_none()
-            && self.d.pipeline_robustness
-            && !crate::envc!("VKB_RT_NOROBUST").is_ok_and(|v| v == "0")
-            && trs.iter().any(|t| t.user_words.iter().any(|u| u.root == 6 + 0x100));
+        let no_robust_ssbo = self.d.pipeline_robustness
+            && !crate::envc!("VKB_RT_NOROBUST").is_ok_and(|v| v == "0");
         let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
         self.making_n += 1;
         let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx, no_robust_ssbo };

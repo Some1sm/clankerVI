@@ -42,10 +42,16 @@
 
 use crate::*;
 
-/// The kinds written back: (width, height, DXGI format). The D3D12 path's default
-/// (`"256x256f41,256x256f16,64x64f16,128x128f36"`, texback.rs `kinds`): those victory-gpu's read
-/// watch found the title's CPU code reading (R32_FLOAT, R32G32_FLOAT, R16G16_UINT).
-const KINDS: [(u64, u32, u32); 4] = [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
+/// The kinds written back: (width, height, DXGI format). Matches `victory-gpu`
+/// `texback.rs` (`256x256f41,256x256f16,64x64f16,128x128f36,64x64f50`: ocean/buoyancy maps +
+/// water flow map, `R32_FLOAT`, `R32G32_FLOAT`, `R16G16_UINT`, `R8G8_UINT`).
+const KINDS: [(u64, u32, u32); 5] = [
+    (256, 256, 41),
+    (256, 256, 16),
+    (64, 64, 16),
+    (128, 128, 36),
+    (64, 64, 50),
+];
 
 /// One texture's write-back, built on its first use and kept with the image.
 struct Job {

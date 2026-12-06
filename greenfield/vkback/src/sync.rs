@@ -6,10 +6,12 @@ use crate::{VulkanBackend, STAGE_SIZE};
 use ash::vk;
 use frame::d3d::{BarrierGroup, GroupBarrier};
 
-/// Whether D3D12 enhanced barriers narrow `barrier_since`'s destination stage/access masks (`VKB_NARROW_BARRIERS=0`: legacy ALL_COMMANDS).
+/// Whether D3D12 enhanced barriers narrow `barrier_since`'s destination stage/access masks
+/// (`VKB_NARROW_BARRIERS=1` opt-in; defaults to `false` / safe `ALL_COMMANDS` because narrowing
+/// causes HDR/reflection synchronization hazards).
 pub(crate) fn narrow_barriers_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VKB_NARROW_BARRIERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VKB_NARROW_BARRIERS").is_some_and(|v| v == "1"))
 }
 
 #[inline]
