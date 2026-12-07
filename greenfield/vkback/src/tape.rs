@@ -80,20 +80,26 @@ pub struct Rendering {
     pub stencil: Option<vk::RenderingAttachmentInfo<'static>>,
 }
 
+/// Bit flags for `Op::BindVertexBuffer::flags`.
+const VBF_HAS_SIZE: u8 = 1 << 0;
+const VBF_HAS_STRIDE: u8 = 1 << 1;
+
 /// One recorded command, its arguments owned. Push constants and buffer updates keep their bytes
-/// in the tape's byte store (`at`, `len`), so the common draw needs no allocation of its own.
+/// in the tape's byte store (`at`, `len`), while rare multi-slice/vector variants are boxed so the
+/// common draws, barriers, and binds stay compact (`<= 40` bytes per `Op`).
 #[derive(Clone)]
 pub enum Op {
-    Barrier(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::DependencyFlags, Vec<vk::MemoryBarrier<'static>>, Vec<vk::BufferMemoryBarrier<'static>>, Vec<vk::ImageMemoryBarrier<'static>>),
-    Barrier2(vk::DependencyFlags, Vec<vk::MemoryBarrier2<'static>>, Vec<vk::BufferMemoryBarrier2<'static>>, Vec<vk::ImageMemoryBarrier2<'static>>),
-    CopyBuffer(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>),
-    CopyBufferToImage(vk::Buffer, vk::Image, vk::ImageLayout, Vec<vk::BufferImageCopy>),
-    CopyImageToBuffer(vk::Image, vk::ImageLayout, vk::Buffer, Vec<vk::BufferImageCopy>),
-    CopyImage(vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, Vec<vk::ImageCopy>),
-    ResolveImage(vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, Vec<vk::ImageResolve>),
-    ClearColor(vk::Image, vk::ImageLayout, vk::ClearColorValue, Vec<vk::ImageSubresourceRange>),
-    ClearDepth(vk::Image, vk::ImageLayout, vk::ClearDepthStencilValue, Vec<vk::ImageSubresourceRange>),
-    ClearAttachments(Vec<vk::ClearAttachment>, Vec<vk::ClearRect>),
+    Barrier(Box<(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::DependencyFlags, Vec<vk::MemoryBarrier<'static>>, Vec<vk::BufferMemoryBarrier<'static>>, Vec<vk::ImageMemoryBarrier<'static>>)>),
+    Barrier2(Box<(vk::DependencyFlags, Vec<vk::MemoryBarrier2<'static>>, Vec<vk::BufferMemoryBarrier2<'static>>, Vec<vk::ImageMemoryBarrier2<'static>>)>),
+    MemBarrier2(vk::PipelineStageFlags2, vk::AccessFlags2, vk::PipelineStageFlags2, vk::AccessFlags2),
+    CopyBuffer(Box<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)>),
+    CopyBufferToImage(Box<(vk::Buffer, vk::Image, vk::ImageLayout, Vec<vk::BufferImageCopy>)>),
+    CopyImageToBuffer(Box<(vk::Image, vk::ImageLayout, vk::Buffer, Vec<vk::BufferImageCopy>)>),
+    CopyImage(Box<(vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, Vec<vk::ImageCopy>)>),
+    ResolveImage(Box<(vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, Vec<vk::ImageResolve>)>),
+    ClearColor(Box<(vk::Image, vk::ImageLayout, vk::ClearColorValue, Vec<vk::ImageSubresourceRange>)>),
+    ClearDepth(Box<(vk::Image, vk::ImageLayout, vk::ClearDepthStencilValue, Vec<vk::ImageSubresourceRange>)>),
+    ClearAttachments(Box<(Vec<vk::ClearAttachment>, Vec<vk::ClearRect>)>),
     BeginRendering(Box<Rendering>),
     EndRendering,
     Push { layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, offset: u32, at: u32, len: u32 },
@@ -101,8 +107,8 @@ pub enum Op {
     BindPipeline(vk::PipelineBindPoint, vk::Pipeline),
     /// vkback's two descriptor buffers, their offsets for sets 0 and 1 and the embedded samplers of set 2 (`bind_descriptors`).
     BindDescriptors(vk::PipelineBindPoint, vk::PipelineLayout, [vk::DeviceAddress; 2]),
-    BindVertexBuffer { first: u32, buf: vk::Buffer, offset: u64, size: Option<u64>, stride: Option<u64> },
-    BindVertexBuffers { first: u32, bufs: Vec<vk::Buffer>, offsets: Vec<u64>, sizes: Option<Vec<u64>>, strides: Option<Vec<u64>> },
+    BindVertexBuffer { first: u8, flags: u8, stride: u32, buf: vk::Buffer, offset: u64, size: u64 },
+    BindVertexBuffers(Box<(u32, Vec<vk::Buffer>, Vec<u64>, Option<Vec<u64>>, Option<Vec<u64>>)>),
     BindIndexBuffer(vk::Buffer, u64, vk::IndexType),
     BindIndexBuffer2(vk::Buffer, u64, u64, vk::IndexType),
     Draw(u32, u32, u32, u32),
@@ -118,7 +124,9 @@ pub enum Op {
     ResetQueryPool(vk::QueryPool, u32, u32),
     BeginQuery(vk::QueryPool, u32, vk::QueryControlFlags),
     EndQuery(vk::QueryPool, u32),
+    Viewport1(vk::Viewport),
     Viewports(Vec<vk::Viewport>),
+    Scissor1(vk::Rect2D),
     Scissors(Vec<vk::Rect2D>),
     StencilReference(vk::StencilFaceFlags, u32),
     StencilWriteMask(vk::StencilFaceFlags, u32),
@@ -134,6 +142,7 @@ pub fn is_compute_safe(op: &Op) -> bool {
     match op {
         Op::Barrier(..)
         | Op::Barrier2(..)
+        | Op::MemBarrier2(..)
         | Op::CopyBuffer(..)
         | Op::CopyBufferToImage(..)
         | Op::CopyImageToBuffer(..)
@@ -153,7 +162,7 @@ pub fn is_compute_safe(op: &Op) -> bool {
         | Op::BeginRendering(..)
         | Op::EndRendering
         | Op::BindVertexBuffer { .. }
-        | Op::BindVertexBuffers { .. }
+        | Op::BindVertexBuffers(..)
         | Op::BindIndexBuffer(..)
         | Op::BindIndexBuffer2(..)
         | Op::Draw(..)
@@ -164,7 +173,9 @@ pub fn is_compute_safe(op: &Op) -> bool {
         | Op::DrawMeshIndirect(..)
         | Op::BeginQuery(..)
         | Op::EndQuery(..)
+        | Op::Viewport1(..)
         | Op::Viewports(..)
+        | Op::Scissor1(..)
         | Op::Scissors(..)
         | Op::StencilReference(..)
         | Op::StencilWriteMask(..)
@@ -254,10 +265,16 @@ pub fn sanitize_compute_barrier2(b: &vk::MemoryBarrier2<'static>) -> vk::MemoryB
 }
 
 /// A command buffer's recorded commands.
-#[derive(Default)]
 pub struct TapeData {
     pub ops: Vec<Op>,
     pub bytes: Vec<u8>,
+    pub compute_safe: bool,
+}
+
+impl Default for TapeData {
+    fn default() -> Self {
+        Self { ops: Vec::with_capacity(64), bytes: Vec::with_capacity(512), compute_safe: true }
+    }
 }
 
 // SAFETY: the only pointers in an `Op` are the Vulkan structs' `p_next` (checked null when
@@ -281,11 +298,43 @@ macro_rules! own_all {
     };
 }
 
+#[derive(Default)]
+struct StoreInner {
+    active: Option<(u64, TapeData)>,
+    tapes: HashMap<u64, TapeData>,
+}
+
+impl StoreInner {
+    #[inline]
+    fn get(&self, id: u64) -> Option<&TapeData> {
+        if let Some((aid, ref td)) = self.active && aid == id {
+            return Some(td);
+        }
+        self.tapes.get(&id)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: u64) -> Option<&mut TapeData> {
+        if let Some((aid, ref mut td)) = self.active && aid == id {
+            return Some(td);
+        }
+        self.tapes.get_mut(&id)
+    }
+
+    #[inline]
+    fn flush_active(&mut self) {
+        if let Some((aid, td)) = self.active.take() {
+            self.tapes.insert(aid, td);
+        }
+    }
+}
+
 /// The tapes of the command buffers not handed over yet (no Vulkan: unit-testable).
 #[derive(Default)]
 pub struct Store {
     next: Cell<u64>,
-    tapes: RefCell<HashMap<u64, TapeData>>,
+    inner: RefCell<StoreInner>,
+    pool: Arc<Mutex<Vec<TapeData>>>,
     /// Since the last report: command buffers taped, commands, commands for a tape that was gone
     /// (dropped: a bug, counted).
     pub stats: Cell<[u64; 3]>,
@@ -298,30 +347,40 @@ impl Store {
         self.stats.set(s);
     }
 
-    /// A new virtual command buffer with an empty tape.
+    /// A new virtual command buffer with an empty tape, reusing a pooled `TapeData` when available.
     pub fn open(&self) -> vk::CommandBuffer {
         let id = self.next.get() + 1;
         self.next.set(id);
-        self.tapes.borrow_mut().insert(id, TapeData::default());
+        let td = self.pool.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
+        let mut inner = self.inner.borrow_mut();
+        inner.flush_active();
+        inner.active = Some((id, td));
+        drop(inner);
         self.count(0, 1);
         virt(id)
     }
 
     #[inline]
     pub fn push(&self, cb: vk::CommandBuffer, op: Op) {
-        match self.tapes.borrow_mut().get_mut(&(cb.as_raw() & !TAG_MASK)) {
-            Some(t) => t.ops.push(op),
+        let safe = is_compute_safe(&op);
+        match self.inner.borrow_mut().get_mut(cb.as_raw() & !TAG_MASK) {
+            Some(t) => {
+                t.compute_safe &= safe;
+                t.ops.push(op);
+            }
             None => self.count(2, 1),
         }
         self.count(1, 1);
     }
 
     pub fn push_bytes(&self, cb: vk::CommandBuffer, bytes: &[u8], op: impl FnOnce(u32, u32) -> Op) {
-        match self.tapes.borrow_mut().get_mut(&(cb.as_raw() & !TAG_MASK)) {
+        match self.inner.borrow_mut().get_mut(cb.as_raw() & !TAG_MASK) {
             Some(t) => {
                 let at = t.bytes.len() as u32;
                 t.bytes.extend_from_slice(bytes);
-                t.ops.push(op(at, bytes.len() as u32));
+                let built = op(at, bytes.len() as u32);
+                t.compute_safe &= is_compute_safe(&built);
+                t.ops.push(built);
             }
             None => self.count(2, 1),
         }
@@ -332,10 +391,9 @@ impl Store {
         if cbs.is_empty() || !cbs.iter().all(|c| is_virtual(*c)) {
             return false;
         }
-        let t = self.tapes.borrow();
+        let inner = self.inner.borrow();
         cbs.iter().all(|cb| {
-            t.get(&(cb.as_raw() & !TAG_MASK))
-                .is_some_and(|td| td.ops.iter().all(is_compute_safe))
+            inner.get(cb.as_raw() & !TAG_MASK).is_some_and(|td| td.compute_safe)
         })
     }
 
@@ -348,29 +406,33 @@ impl Store {
     pub fn batch_for(&self, cbs: &[vk::CommandBuffer], serial: u64, timeline: vk::Semaphore, is_compute: bool) -> Option<Batch> {
         let mut ids = vec![];
         let mut data = vec![];
-        let mut t = self.tapes.borrow_mut();
+        let mut inner = self.inner.borrow_mut();
+        inner.flush_active();
         for &cb in cbs.iter().filter(|c| is_virtual(**c)) {
             let id = cb.as_raw() & !TAG_MASK;
             // A tape that is gone was counted at its commands; its command buffer is left out (`resolve`).
-            data.push(Mutex::new(t.remove(&id)));
+            data.push(Mutex::new(inner.tapes.remove(&id)));
             ids.push(id);
         }
+        drop(inner);
         if ids.is_empty() {
             return None;
         }
         let n = ids.len();
         let mut order: Vec<(u64, usize)> = ids.iter().copied().zip(0..).collect();
         order.sort_unstable();
-        Some(Batch { order, tapes: data, out: (0..n).map(|_| AtomicU64::new(0)).collect(), next: AtomicUsize::new(0), left: Mutex::new(n), cv: Condvar::new(), serial, timeline, is_compute })
+        Some(Batch { order, tapes: data, out: (0..n).map(|_| AtomicU64::new(0)).collect(), next: AtomicUsize::new(0), left: Mutex::new(n), cv: Condvar::new(), pool: Arc::clone(&self.pool), serial, timeline, is_compute })
     }
 
     pub fn clear(&self) {
-        self.tapes.borrow_mut().clear();
+        let mut inner = self.inner.borrow_mut();
+        inner.active = None;
+        inner.tapes.clear();
     }
 
     #[cfg(test)]
     pub fn ops_of(&self, cb: vk::CommandBuffer) -> Vec<Op> {
-        self.tapes.borrow().get(&(cb.as_raw() & !TAG_MASK)).map(|t| t.ops.clone()).unwrap_or_default()
+        self.inner.borrow().get(cb.as_raw() & !TAG_MASK).map(|t| t.ops.clone()).unwrap_or_default()
     }
 }
 
@@ -515,6 +577,7 @@ pub struct Batch {
     next: AtomicUsize,
     left: Mutex<usize>,
     cv: Condvar,
+    pool: Arc<Mutex<Vec<TapeData>>>,
     serial: u64,
     timeline: vk::Semaphore,
     is_compute: bool,
@@ -584,7 +647,19 @@ impl WorkerState {
                 return;
             }
             let t = b.tapes[i].lock().unwrap_or_else(|p| p.into_inner()).take();
-            let cb = t.and_then(|t| rec(&t, self));
+            let cb = t.as_ref().and_then(|t| rec(t, self));
+            if let Some(mut td) = t
+                && td.ops.capacity() <= 16384
+                && td.bytes.capacity() <= 262144
+            {
+                td.ops.clear();
+                td.bytes.clear();
+                td.compute_safe = true;
+                let mut pool = b.pool.lock().unwrap_or_else(|p| p.into_inner());
+                if pool.len() < 256 {
+                    pool.push(td);
+                }
+            }
             if cb.is_none() {
                 failed.fetch_add(1, Ordering::Relaxed);
             }
@@ -681,7 +756,8 @@ pub unsafe fn replay_for(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8], 
     let d = &f.dev;
     unsafe {
         match op {
-            Op::Barrier(s, t, dep, m, b, i) => {
+            Op::Barrier(inner) => {
+                let (s, t, dep, m, b, i) = &**inner;
                 if !is_compute {
                     d.cmd_pipeline_barrier(cb, *s, *t, *dep, m, b, i);
                 } else {
@@ -712,7 +788,8 @@ pub unsafe fn replay_for(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8], 
                     d.cmd_pipeline_barrier(cb, sanitize_compute_stage(*s), sanitize_compute_stage(*t), *dep, &ms, &bs, &is);
                 }
             }
-            Op::Barrier2(flags, m, b, i) => {
+            Op::Barrier2(inner) => {
+                let (flags, m, b, i) = &**inner;
                 if !is_compute {
                     d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(*flags).memory_barriers(m).buffer_memory_barriers(b).image_memory_barriers(i));
                 } else {
@@ -740,14 +817,23 @@ pub unsafe fn replay_for(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8], 
                     d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(*flags).memory_barriers(&ms).buffer_memory_barriers(&bs).image_memory_barriers(&is));
                 }
             }
-            Op::CopyBuffer(s, t, r) => d.cmd_copy_buffer(cb, *s, *t, r),
-            Op::CopyBufferToImage(s, i, l, r) => d.cmd_copy_buffer_to_image(cb, *s, *i, *l, r),
-            Op::CopyImageToBuffer(i, l, s, r) => d.cmd_copy_image_to_buffer(cb, *i, *l, *s, r),
-            Op::CopyImage(s, sl, t, tl, r) => d.cmd_copy_image(cb, *s, *sl, *t, *tl, r),
-            Op::ResolveImage(s, sl, t, tl, r) => d.cmd_resolve_image(cb, *s, *sl, *t, *tl, r),
-            Op::ClearColor(i, l, c, r) => d.cmd_clear_color_image(cb, *i, *l, c, r),
-            Op::ClearDepth(i, l, c, r) => d.cmd_clear_depth_stencil_image(cb, *i, *l, c, r),
-            Op::ClearAttachments(a, r) => d.cmd_clear_attachments(cb, a, r),
+            Op::MemBarrier2(ss, sa, ds, da) => {
+                let (ss, sa, ds, da) = if is_compute {
+                    (sanitize_compute_stage2(*ss), sanitize_compute_access2(*sa), sanitize_compute_stage2(*ds), sanitize_compute_access2(*da))
+                } else {
+                    (*ss, *sa, *ds, *da)
+                };
+                let mb = vk::MemoryBarrier2::default().src_stage_mask(ss).src_access_mask(sa).dst_stage_mask(ds).dst_access_mask(da);
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mb)));
+            }
+            Op::CopyBuffer(inner) => d.cmd_copy_buffer(cb, inner.0, inner.1, &inner.2),
+            Op::CopyBufferToImage(inner) => d.cmd_copy_buffer_to_image(cb, inner.0, inner.1, inner.2, &inner.3),
+            Op::CopyImageToBuffer(inner) => d.cmd_copy_image_to_buffer(cb, inner.0, inner.1, inner.2, &inner.3),
+            Op::CopyImage(inner) => d.cmd_copy_image(cb, inner.0, inner.1, inner.2, inner.3, &inner.4),
+            Op::ResolveImage(inner) => d.cmd_resolve_image(cb, inner.0, inner.1, inner.2, inner.3, &inner.4),
+            Op::ClearColor(inner) => d.cmd_clear_color_image(cb, inner.0, inner.1, &inner.2, &inner.3),
+            Op::ClearDepth(inner) => d.cmd_clear_depth_stencil_image(cb, inner.0, inner.1, &inner.2, &inner.3),
+            Op::ClearAttachments(inner) => d.cmd_clear_attachments(cb, &inner.0, &inner.1),
             Op::BeginRendering(r) => {
                 let mut ri = vk::RenderingInfo::default().flags(r.flags).render_area(r.area).layer_count(r.layers).view_mask(r.view_mask).color_attachments(&r.colors);
                 if let Some(x) = r.depth.as_ref() {
@@ -772,8 +858,16 @@ pub unsafe fn replay_for(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8], 
                 f.dbx.cmd_set_descriptor_buffer_offsets(cb, *bp, *layout, 0, &[0, 1], &[0, 0]);
                 f.dbx.cmd_bind_descriptor_buffer_embedded_samplers(cb, *bp, *layout, 2);
             }
-            Op::BindVertexBuffer { first, buf, offset, size, stride } => d.cmd_bind_vertex_buffers2(cb, *first, &[*buf], &[*offset], size.as_ref().map(std::slice::from_ref), stride.as_ref().map(std::slice::from_ref)),
-            Op::BindVertexBuffers { first, bufs, offsets, sizes, strides } => d.cmd_bind_vertex_buffers2(cb, *first, bufs, offsets, sizes.as_deref(), strides.as_deref()),
+            Op::BindVertexBuffer { first, flags, stride, buf, offset, size } => {
+                let stride64 = u64::from(*stride);
+                let sz = ((*flags & VBF_HAS_SIZE) != 0).then_some(std::slice::from_ref(size));
+                let st = ((*flags & VBF_HAS_STRIDE) != 0).then_some(std::slice::from_ref(&stride64));
+                d.cmd_bind_vertex_buffers2(cb, u32::from(*first), std::slice::from_ref(buf), std::slice::from_ref(offset), sz, st);
+            }
+            Op::BindVertexBuffers(inner) => {
+                let (first, bufs, offsets, sizes, strides) = &**inner;
+                d.cmd_bind_vertex_buffers2(cb, *first, bufs, offsets, sizes.as_deref(), strides.as_deref());
+            }
             Op::BindIndexBuffer(b, o, t) => d.cmd_bind_index_buffer(cb, *b, *o, *t),
             Op::BindIndexBuffer2(b, o, s, t) => match f.m5.as_ref() {
                 Some(m5) => m5.cmd_bind_index_buffer2(cb, *b, *o, *s, *t),
@@ -792,7 +886,9 @@ pub unsafe fn replay_for(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8], 
             Op::ResetQueryPool(p, a, n) => d.cmd_reset_query_pool(cb, *p, *a, *n),
             Op::BeginQuery(p, q, fl) => d.cmd_begin_query(cb, *p, *q, *fl),
             Op::EndQuery(p, q) => d.cmd_end_query(cb, *p, *q),
+            Op::Viewport1(v) => d.cmd_set_viewport_with_count(cb, std::slice::from_ref(v)),
             Op::Viewports(v) => d.cmd_set_viewport_with_count(cb, v),
+            Op::Scissor1(s) => d.cmd_set_scissor_with_count(cb, std::slice::from_ref(s)),
             Op::Scissors(s) => d.cmd_set_scissor_with_count(cb, s),
             Op::StencilReference(fm, r) => d.cmd_set_stencil_reference(cb, *fm, *r),
             Op::StencilWriteMask(fm, m) => d.cmd_set_stencil_write_mask(cb, *fm, *m),
@@ -821,41 +917,48 @@ macro_rules! direct_or_tape {
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 impl Tape {
     pub unsafe fn cmd_pipeline_barrier(&self, cb: vk::CommandBuffer, s: vk::PipelineStageFlags, t: vk::PipelineStageFlags, dep: vk::DependencyFlags, m: &[vk::MemoryBarrier<'_>], b: &[vk::BufferMemoryBarrier<'_>], i: &[vk::ImageMemoryBarrier<'_>]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_pipeline_barrier(cb, s, t, dep, m, b, i), Op::Barrier(s, t, dep, own_all!(MemoryBarrier, m), own_all!(BufferMemoryBarrier, b), own_all!(ImageMemoryBarrier, i)))
+        direct_or_tape!(self, cb, self.f.dev.cmd_pipeline_barrier(cb, s, t, dep, m, b, i), Op::Barrier(Box::new((s, t, dep, own_all!(MemoryBarrier, m), own_all!(BufferMemoryBarrier, b), own_all!(ImageMemoryBarrier, i)))))
     }
     pub unsafe fn cmd_pipeline_barrier2(&self, cb: vk::CommandBuffer, di: &vk::DependencyInfo<'_>) {
         direct_or_tape!(self, cb, self.f.dev.cmd_pipeline_barrier2(cb, di), {
             assert!(di.p_next.is_null(), "tape: DependencyInfo with a p_next chain");
-            // SAFETY: the counts and pointers of a DependencyInfo the caller built from slices.
-            let m: &[vk::MemoryBarrier2] = if di.memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_memory_barriers, di.memory_barrier_count as usize) } };
-            let b: &[vk::BufferMemoryBarrier2] = if di.buffer_memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_buffer_memory_barriers, di.buffer_memory_barrier_count as usize) } };
-            let i: &[vk::ImageMemoryBarrier2] = if di.image_memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_image_memory_barriers, di.image_memory_barrier_count as usize) } };
-            Op::Barrier2(di.dependency_flags, own_all!(MemoryBarrier2, m), own_all!(BufferMemoryBarrier2, b), own_all!(ImageMemoryBarrier2, i))
+            if di.dependency_flags.is_empty() && di.memory_barrier_count == 1 && di.buffer_memory_barrier_count == 0 && di.image_memory_barrier_count == 0 {
+                // SAFETY: count == 1 guarantees `p_memory_barriers` points to a single valid barrier.
+                let mb = unsafe { &*di.p_memory_barriers };
+                assert!(mb.p_next.is_null(), "tape: MemoryBarrier2 with a p_next chain");
+                Op::MemBarrier2(mb.src_stage_mask, mb.src_access_mask, mb.dst_stage_mask, mb.dst_access_mask)
+            } else {
+                // SAFETY: the counts and pointers of a DependencyInfo the caller built from slices.
+                let m: &[vk::MemoryBarrier2] = if di.memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_memory_barriers, di.memory_barrier_count as usize) } };
+                let b: &[vk::BufferMemoryBarrier2] = if di.buffer_memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_buffer_memory_barriers, di.buffer_memory_barrier_count as usize) } };
+                let i: &[vk::ImageMemoryBarrier2] = if di.image_memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_image_memory_barriers, di.image_memory_barrier_count as usize) } };
+                Op::Barrier2(Box::new((di.dependency_flags, own_all!(MemoryBarrier2, m), own_all!(BufferMemoryBarrier2, b), own_all!(ImageMemoryBarrier2, i))))
+            }
         })
     }
     pub unsafe fn cmd_copy_buffer(&self, cb: vk::CommandBuffer, s: vk::Buffer, t: vk::Buffer, r: &[vk::BufferCopy]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_copy_buffer(cb, s, t, r), Op::CopyBuffer(s, t, r.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_copy_buffer(cb, s, t, r), Op::CopyBuffer(Box::new((s, t, r.to_vec()))))
     }
     pub unsafe fn cmd_copy_buffer_to_image(&self, cb: vk::CommandBuffer, s: vk::Buffer, i: vk::Image, l: vk::ImageLayout, r: &[vk::BufferImageCopy]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_copy_buffer_to_image(cb, s, i, l, r), Op::CopyBufferToImage(s, i, l, r.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_copy_buffer_to_image(cb, s, i, l, r), Op::CopyBufferToImage(Box::new((s, i, l, r.to_vec()))))
     }
     pub unsafe fn cmd_copy_image_to_buffer(&self, cb: vk::CommandBuffer, i: vk::Image, l: vk::ImageLayout, s: vk::Buffer, r: &[vk::BufferImageCopy]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_copy_image_to_buffer(cb, i, l, s, r), Op::CopyImageToBuffer(i, l, s, r.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_copy_image_to_buffer(cb, i, l, s, r), Op::CopyImageToBuffer(Box::new((i, l, s, r.to_vec()))))
     }
     pub unsafe fn cmd_copy_image(&self, cb: vk::CommandBuffer, s: vk::Image, sl: vk::ImageLayout, t: vk::Image, tl: vk::ImageLayout, r: &[vk::ImageCopy]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_copy_image(cb, s, sl, t, tl, r), Op::CopyImage(s, sl, t, tl, r.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_copy_image(cb, s, sl, t, tl, r), Op::CopyImage(Box::new((s, sl, t, tl, r.to_vec()))))
     }
     pub unsafe fn cmd_resolve_image(&self, cb: vk::CommandBuffer, s: vk::Image, sl: vk::ImageLayout, t: vk::Image, tl: vk::ImageLayout, r: &[vk::ImageResolve]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_resolve_image(cb, s, sl, t, tl, r), Op::ResolveImage(s, sl, t, tl, r.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_resolve_image(cb, s, sl, t, tl, r), Op::ResolveImage(Box::new((s, sl, t, tl, r.to_vec()))))
     }
     pub unsafe fn cmd_clear_color_image(&self, cb: vk::CommandBuffer, i: vk::Image, l: vk::ImageLayout, c: &vk::ClearColorValue, r: &[vk::ImageSubresourceRange]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_clear_color_image(cb, i, l, c, r), Op::ClearColor(i, l, *c, r.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_clear_color_image(cb, i, l, c, r), Op::ClearColor(Box::new((i, l, *c, r.to_vec()))))
     }
     pub unsafe fn cmd_clear_depth_stencil_image(&self, cb: vk::CommandBuffer, i: vk::Image, l: vk::ImageLayout, c: &vk::ClearDepthStencilValue, r: &[vk::ImageSubresourceRange]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_clear_depth_stencil_image(cb, i, l, c, r), Op::ClearDepth(i, l, *c, r.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_clear_depth_stencil_image(cb, i, l, c, r), Op::ClearDepth(Box::new((i, l, *c, r.to_vec()))))
     }
     pub unsafe fn cmd_clear_attachments(&self, cb: vk::CommandBuffer, a: &[vk::ClearAttachment], r: &[vk::ClearRect]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_clear_attachments(cb, a, r), Op::ClearAttachments(a.to_vec(), r.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_clear_attachments(cb, a, r), Op::ClearAttachments(Box::new((a.to_vec(), r.to_vec()))))
     }
     pub unsafe fn cmd_begin_rendering(&self, cb: vk::CommandBuffer, ri: &vk::RenderingInfo<'_>) {
         direct_or_tape!(self, cb, self.f.dev.cmd_begin_rendering(cb, ri), {
@@ -902,8 +1005,16 @@ impl Tape {
     }
     pub unsafe fn cmd_bind_vertex_buffers2(&self, cb: vk::CommandBuffer, first: u32, bufs: &[vk::Buffer], offsets: &[u64], sizes: Option<&[u64]>, strides: Option<&[u64]>) {
         direct_or_tape!(self, cb, self.f.dev.cmd_bind_vertex_buffers2(cb, first, bufs, offsets, sizes, strides), match (bufs, offsets) {
-            ([buf], [offset]) if sizes.is_none_or(|s| s.len() == 1) && strides.is_none_or(|s| s.len() == 1) => Op::BindVertexBuffer { first, buf: *buf, offset: *offset, size: sizes.map(|s| s[0]), stride: strides.map(|s| s[0]) },
-            _ => Op::BindVertexBuffers { first, bufs: bufs.to_vec(), offsets: offsets.to_vec(), sizes: sizes.map(<[u64]>::to_vec), strides: strides.map(<[u64]>::to_vec) },
+            ([buf], [offset]) if first <= u32::from(u8::MAX)
+                && sizes.is_none_or(|s| s.len() == 1)
+                && strides.is_none_or(|s| s.len() == 1 && u32::try_from(s[0]).is_ok()) =>
+            {
+                let mut flags = 0u8;
+                let size = match sizes { Some(s) => { flags |= VBF_HAS_SIZE; s[0] } None => 0 };
+                let stride = match strides { Some(s) => { flags |= VBF_HAS_STRIDE; s[0] as u32 } None => 0 };
+                Op::BindVertexBuffer { first: first as u8, flags, stride, buf: *buf, offset: *offset, size }
+            }
+            _ => Op::BindVertexBuffers(Box::new((first, bufs.to_vec(), offsets.to_vec(), sizes.map(<[u64]>::to_vec), strides.map(<[u64]>::to_vec)))),
         })
     }
     pub unsafe fn cmd_bind_index_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, o: u64, t: vk::IndexType) {
@@ -953,10 +1064,10 @@ impl Tape {
         direct_or_tape!(self, cb, self.f.dev.cmd_end_query(cb, p, q), Op::EndQuery(p, q))
     }
     pub unsafe fn cmd_set_viewport_with_count(&self, cb: vk::CommandBuffer, v: &[vk::Viewport]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_set_viewport_with_count(cb, v), Op::Viewports(v.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_set_viewport_with_count(cb, v), if v.len() == 1 { Op::Viewport1(v[0]) } else { Op::Viewports(v.to_vec()) })
     }
     pub unsafe fn cmd_set_scissor_with_count(&self, cb: vk::CommandBuffer, s: &[vk::Rect2D]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_set_scissor_with_count(cb, s), Op::Scissors(s.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_set_scissor_with_count(cb, s), if s.len() == 1 { Op::Scissor1(s[0]) } else { Op::Scissors(s.to_vec()) })
     }
     pub unsafe fn cmd_set_stencil_reference(&self, cb: vk::CommandBuffer, fm: vk::StencilFaceFlags, r: u32) {
         direct_or_tape!(self, cb, self.f.dev.cmd_set_stencil_reference(cb, fm, r), Op::StencilReference(fm, r))
@@ -1019,7 +1130,7 @@ mod tests {
         let s = Store::default();
         let cb = s.open();
         s.clear();
-        s.push(cb, Op::CopyBuffer(buf(1), buf(2), vec![]));
+        s.push(cb, Op::CopyBuffer(Box::new((buf(1), buf(2), vec![]))));
         assert_eq!(s.stats.get()[2], 1);
         assert!(s.batch(&[cb], 1).unwrap().tapes[0].lock().unwrap().is_none());
     }
@@ -1096,5 +1207,16 @@ mod tests {
             sanitized.dst_access_mask,
             vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
         );
+    }
+
+    #[test]
+    fn op_size_stays_compact_and_mem_barrier2_computable() {
+        assert!(std::mem::size_of::<Op>() <= 40, "Op size grew to {}", std::mem::size_of::<Op>());
+        assert!(is_compute_safe(&Op::MemBarrier2(
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ,
+        )));
     }
 }
