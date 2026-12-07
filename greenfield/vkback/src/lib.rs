@@ -386,9 +386,9 @@ pub struct VulkanBackend {
     /// Packed per-slot flags (`slotcache::FLAG_*`): read hooks, buffer stride entry, shown image, pending retry.
     pub(crate) slot_flags: crate::slotcache::SlotFlags,
     /// One bit per slot: whether a non-null resource descriptor was written (cleared by `write_null_slot_with_stride`).
-    slot_non_null: Vec<u64>,
+    pub(crate) slot_non_null: Vec<u64>,
     /// A slot whose zero stride entries `slot_reset` owes until its write ends (`write_slot`).
-    stride_owed: Option<u32>,
+    pub(crate) stride_owed: Option<u32>,
     /// Copies of unordered views to write back after the op (device addresses of the copy, of its
     /// snapshot and of the title bytes; bytes).
     exact_back: Vec<(u64, u64, u64, u64)>,
@@ -432,12 +432,12 @@ pub struct VulkanBackend {
     pub min_lod_views: u64,
     /// Our root buffers: the stride table (t255) and a zeroed buffer.
     zero_buf: Option<Buf>,
-    strides: Option<Buf>,
+    pub(crate) strides: Option<Buf>,
     /// `VKB_DBUF0_SENTINEL`: the old resource descriptor buffer, kept, and its canary (desccheck.rs).
     sentinel: Option<(Buf, Buf)>,
-    buffers: fx::FxMap<u64, (u64, u64)>,
+    pub(crate) buffers: fx::FxMap<u64, (u64, u64)>,
     /// slot address -> title address of the buffer view there.
-    view_addr: slotcache::Paged<u64>,
+    pub(crate) view_addr: slotcache::Paged<u64>,
     /// View heap slot of the first view over title memory (`flatviews.rs`; user word 0x100).
     mem_base: u32,
     pub pstate: pipestate::Counts,
@@ -491,7 +491,7 @@ pub struct VulkanBackend {
     /// User word 0x106 (`USER_DISPATCH_THREADS_X`) of the dispatch being recorded: the threads
     /// along X that run, 0 for all of every group (victory-gpu `host_word`, `dispatch`).
     threads_x: u32,
-    watch: Option<u64>,
+    pub(crate) watch: Option<u64>,
     snap: Option<(u64, Vec<u8>)>,
     written: fx::FxSet<u32>,
     texback: texback::TexBack,
@@ -500,7 +500,7 @@ pub struct VulkanBackend {
     mem_watch: HashMap<u64, Vec<u32>>,
     qpool: vk::QueryPool,
     qstats: bool,
-    slot_dbg: HashMap<u32, String>,
+    pub(crate) slot_dbg: HashMap<u32, String>,
     /// Watched ops saved so far (`watch_save`, VKB_WATCH_SAVE).
     watch_saved: u32,
     /// Batch many ops into one submit (off with `VKB_SYNC_OPS`): descriptor writes then also change what earlier recorded ops see.
@@ -580,7 +580,7 @@ pub struct VulkanBackend {
     pub(crate) hot_write_view: std::cell::Cell<u64>,
     pub(crate) hot_draw_dispatch: std::cell::Cell<u64>,
     /// The descriptor bytes of an Execute's index slots, made on a helper thread (`descjob`).
-    aside: std::cell::RefCell<descjob::Aside>,
+    pub(crate) aside: std::cell::RefCell<descjob::Aside>,
     ts_pool: vk::QueryPool,
     ts_n: u32,
     /// GPU op-class timeline: (query, label, command buffer generation).

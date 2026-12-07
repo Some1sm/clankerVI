@@ -174,7 +174,7 @@ pub(crate) struct BufJob {
 impl BufJob {
     /// Bindings in `dbuf0` this buffer job can make non-null.
     #[inline]
-    fn write_mask(&self) -> u16 {
+    pub(crate) fn write_mask(&self) -> u16 {
         let mut m = if self.cbv {
             (1 << 6) | (1 << 7)
         } else if self.kind == 0 {
@@ -583,6 +583,23 @@ impl Aside {
             return None;
         }
         Some(mask)
+    }
+
+    /// Collects a buffer descriptor job while `collecting` is active.
+    #[inline(always)]
+    pub(crate) fn push_buf(&mut self, job: &mut BufJob) {
+        job.null_mask = self.dirty.get(job.index);
+        self.dirty.mark(job.index, job.write_mask());
+        self.jobs.push(Job::Buf(*job));
+    }
+
+    /// Collects a fused null descriptor job while `collecting` is active, skipping if clean and no stride owed.
+    #[inline(always)]
+    pub(crate) fn push_null(&mut self, index: u32, stride_entry: Option<u32>) {
+        let mask = self.dirty.take(index);
+        if mask != 0 || stride_entry.is_some() {
+            self.jobs.push(Job::Null { index, mask, stride_entry });
+        }
     }
 
     /// The collected jobs as the next batch for the helper (`into`: an emptied vector to collect

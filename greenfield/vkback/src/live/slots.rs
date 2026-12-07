@@ -77,6 +77,22 @@ impl Live {
         let index_slots = self.be.index_slots;
         let mut has_hooks = self.be.has_slot_hooks();
         let need_cur_reads = self.be.precise && !self.be.direct;
+        let view_align = self.be.view_align();
+        let texel_align = self.be.texel_align();
+        let limit = crate::SLOT_STRIDES_COUNT.min(u64::from(self.be.cfg.heap_slots)) as u32;
+        let fast_aside = !tracing
+            && self.be.live
+            && !need_cur_reads
+            && self.be.collecting()
+            && self.be.strides.is_some()
+            && self.be.stride_owed.is_none()
+            && self.be.watch.is_none()
+            && !crate::tlcap::on()
+            && self.be.slot_dbg.is_empty()
+            && crate::envc!("VKB_WATCH_BIND").is_err()
+            && crate::envc!("VKB_COVER").is_err()
+            && crate::envc!("VKB_WATCH_SHADER").is_err();
+        let mut aside_guard: Option<std::cell::RefMut<'_, crate::descjob::Aside>> = None;
         let (mut hits, mut not_view, mut written) = (0u64, 0u64, 0u64);
         for r in slots {
             let known_index = if !tracing && r.addr >= ps && r.addr < pe && (r.addr & 31) == 0 {
@@ -86,11 +102,13 @@ impl Live {
                 {
                     hits += 1;
                     if need_cur_reads {
+                        aside_guard = None;
                         self.be.slot_read_at_index(r.addr, index);
                     } else if has_hooks
                         && u64::from(index) < crate::SLOT_STRIDES_COUNT
                         && (self.be.slot_flags.get(index) & crate::slotcache::FLAG_HOOK) != 0
                     {
+                        aside_guard = None;
                         self.be.slot_read_hook(index);
                     }
                     continue;
@@ -116,6 +134,7 @@ impl Live {
                     && *cached == r.words
                 {
                     hits += 1;
+                    aside_guard = None;
                     self.be.slot_read_at(r.addr);
                     continue;
                 }
@@ -127,11 +146,13 @@ impl Live {
             // (`VulkanBackend::supersede_placed`). Other words: an ordinary write.
             if !self.stale_words.is_empty() {
                 if index_slots && self.stale_words.get(&r.addr) == Some(&r.words) {
+                    aside_guard = None;
                     self.be.retry_dropped(r.addr, "slot of a superseded placed texture read with its old words at the index slots (null until a list reads it)");
                     continue;
                 }
                 // Counted: how often the reference's "a draw's read makes it again" happens here.
                 if self.stale_words.remove(&r.addr) == Some(r.words) {
+                    aside_guard = None;
                     self.be.note("slot of a superseded placed texture read by a list with its old words (written again)", || format!("{:#x}", r.addr));
                 }
             }
@@ -139,6 +160,25 @@ impl Live {
                 && let Some(index) = known_index
                 && r.words[0] != frame::views::VIEW_TAG
             {
+                if fast_aside
+                    && index < limit
+                    && (self.be.slot_flags.get(index) & (crate::slotcache::FLAG_HOOK | crate::slotcache::FLAG_IMAGE)) == 0
+                {
+                    if self.be.is_slot_non_null(index) {
+                        if let Some(w) = self.be.slot_non_null.get_mut((index as usize) >> 6) {
+                            *w &= !(1u64 << (index & 63));
+                        }
+                        let had_buf = self.be.slot_flags.clear(index, crate::slotcache::FLAG_BUFFER);
+                        aside_guard.get_or_insert_with(|| self.be.aside.borrow_mut()).push_null(index, had_buf.then_some(0));
+                        written += 1;
+                    }
+                    if let Some(cached) = self.slot_cache.primary_slot_mut(index) {
+                        *cached = r.words;
+                    }
+                    not_view += 1;
+                    continue;
+                }
+                aside_guard = None;
                 if has_hooks || need_cur_reads {
                     self.be.slot_read_at_index(r.addr, index);
                 }
@@ -153,6 +193,100 @@ impl Live {
                 continue;
             }
             let resolved = self.table.resolve_ref(r.words);
+            if fast_aside
+                && let Some(index) = known_index
+                && index < limit
+                && (self.be.slot_flags.get(index) & (crate::slotcache::FLAG_HOOK | crate::slotcache::FLAG_IMAGE)) == 0
+                && let ResolvedRef::View(v) = resolved
+            {
+                let fast = match v {
+                    frame::views::ViewRef::Constant { address, size } => {
+                        Some((0u32, true, false, address, u64::from(size), 0u32, false, 0u32))
+                    }
+                    frame::views::ViewRef::Shader { resource, desc: Some(d) }
+                        if d[1] == 1 && resource != 0 && self.known.contains(&resource) =>
+                    {
+                        self.be.buffers.get(&resource).map(|&(base, rsize)| {
+                            let (first, num, stride, raw) = crate::viewdesc::buffer(true, d);
+                            let (at, len, entry, typed) = VulkanBackend::buffer_view_layout(base, rsize, d[0], first, num, stride, raw);
+                            (0u32, false, true, at, len, entry, typed, d[0])
+                        })
+                    }
+                    frame::views::ViewRef::Unordered { resource, desc: Some(d), .. }
+                        if d[1] == 1 && resource != 0 && self.known.contains(&resource) =>
+                    {
+                        self.be.buffers.get(&resource).map(|&(base, rsize)| {
+                            let (first, num, stride, raw) = crate::viewdesc::buffer(false, d);
+                            let (at, len, entry, typed) = VulkanBackend::buffer_view_layout(base, rsize, d[0], first, num, stride, raw);
+                            (1u32, false, true, at, len, entry, typed, d[0])
+                        })
+                    }
+                    frame::views::ViewRef::Placed { unordered, address, resource, desc: d, .. } if resource[0] == 1 => {
+                        let (first, num, stride, raw) = crate::viewdesc::buffer(!unordered, d);
+                        if first == 0 {
+                            let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+                            let raw = raw || d[0] == 39;
+                            let (at, len, entry, typed) = VulkanBackend::buffer_view_layout(address, rsize, d[0], 0, num, stride, raw);
+                            Some((if unordered { 1u32 } else { 0u32 }, false, true, at, len, entry, typed, d[0]))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((kind, cbv, twin, at, len, entry, typed, format)) = fast {
+                    if at == 0 {
+                        if !self.be.view_addr.set_primary_slot(index, 0) {
+                            self.be.view_addr.insert(r.addr, 0);
+                        }
+                        if entry != 0 {
+                            self.be.slot_flags.set(index, crate::slotcache::FLAG_BUFFER);
+                        }
+                        self.be.issues.hit("buffer view of address 0 (null)", || format!("slot {index} len {len}"));
+                        if let Some(w) = self.be.slot_non_null.get_mut((index as usize) >> 6) {
+                            *w &= !(1u64 << (index & 63));
+                        }
+                        aside_guard.get_or_insert_with(|| self.be.aside.borrow_mut()).push_null(index, Some(entry));
+                        self.be.slot_writes.0 += 1;
+                        if let Some(cached) = self.slot_cache.primary_slot_mut(index) {
+                            *cached = r.words;
+                        }
+                        written += 1;
+                        continue;
+                    }
+                    if at.is_multiple_of(view_align) && (!typed || at.is_multiple_of(texel_align)) {
+                        if !self.be.view_addr.set_primary_slot(index, at) {
+                            self.be.view_addr.insert(r.addr, at);
+                        }
+                        let va = if cbv { 0 } else { at };
+                        if va != 0 || entry != 0 {
+                            self.be.slot_flags.set(index, crate::slotcache::FLAG_BUFFER);
+                        }
+                        let mut job = crate::descjob::BufJob {
+                            index,
+                            kind,
+                            cbv,
+                            twin,
+                            addr: at,
+                            len,
+                            texel: typed.then_some((kind == 0, format)),
+                            entry: Some(entry),
+                            null_mask: 0,
+                        };
+                        aside_guard.get_or_insert_with(|| self.be.aside.borrow_mut()).push_buf(&mut job);
+                        if let Some(w) = self.be.slot_non_null.get_mut((index as usize) >> 6) {
+                            *w |= 1u64 << (index & 63);
+                        }
+                        self.be.slot_writes.0 += 1;
+                        if let Some(cached) = self.slot_cache.primary_slot_mut(index) {
+                            *cached = r.words;
+                        }
+                        written += 1;
+                        continue;
+                    }
+                }
+            }
+            aside_guard = None;
             if let Some(t) = self.trace.as_mut() {
                 use std::io::Write;
                 let mut line = format!("    slot {:#x} {:x?} -> {:?}", r.addr, r.words, resolved);

@@ -5,9 +5,9 @@
 use crate::*;
 
 impl VulkanBackend {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn write_buffer_view(&mut self, index: u32, slot_addr: u64, srv: bool, base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) {
-        crate::watch::bind(index, slot_addr, srv, base, rsize, first, num, stride, self.rec.cur_pipeline);
+    /// Decodes a D3D12 buffer view into `(addr, clamped_len, stride_entry, is_typed)`.
+    #[inline]
+    pub(crate) fn buffer_view_layout(base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) -> (u64, u64, u32, bool) {
         let (esize, entry, typed) = if raw {
             (4u64, 1u32, false)
         } else if stride != 0 && format == 0 {
@@ -16,17 +16,24 @@ impl VulkanBackend {
             let b = fmt::dxgi(format, false).map_or(4, |f| f.1);
             (u64::from(b), b | fmt::view_kind(format), true)
         };
-        let (off, len) = (first * esize, (num * esize).min(rsize.saturating_sub(first * esize)));
+        let off = first * esize;
+        let len = (num * esize).min(rsize.saturating_sub(off));
+        (base + off, len, entry, typed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_buffer_view(&mut self, index: u32, slot_addr: u64, srv: bool, base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) {
+        crate::watch::bind(index, slot_addr, srv, base, rsize, first, num, stride, self.rec.cur_pipeline);
+        let (at, len, entry, typed) = Self::buffer_view_layout(base, rsize, format, first, num, stride, raw);
         // VKB_WATCH_SHADER: the decoded view next to its description (`watch_dump`).
         if !self.slot_dbg.is_empty()
             && let Some(d) = self.slot_dbg.get_mut(&index)
         {
-            d.push_str(&format!(" => buffer {:#x}+{len:#x} entry {entry:#x}", base + off));
+            d.push_str(&format!(" => buffer {at:#x}+{len:#x} entry {entry:#x}"));
         }
         // One `locate_span` for the view, its raw twin and its texel form (`write_buffer`; where
         // it is not located, address 0, not on 4 bytes or not committed, the twin and the texel
         // form read null with the slot).
-        let at = base + off;
         let kind = if srv { 0 } else { 1 };
         if typed && !at.is_multiple_of(self.texel_align()) && at.is_multiple_of(self.view_align()) {
             // A texel form off its alignment gets an exact copy, only where the view itself is
