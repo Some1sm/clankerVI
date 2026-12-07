@@ -162,7 +162,8 @@ impl Live {
             {
                 if fast_aside
                     && index < limit
-                    && (self.be.slot_flags.get(index) & (crate::slotcache::FLAG_HOOK | crate::slotcache::FLAG_IMAGE)) == 0
+                    && self.be.stride_owed.is_none()
+                    && (self.be.slot_flags.get(index) & (crate::slotcache::FLAG_HOOK | crate::slotcache::FLAG_IMAGE | crate::slotcache::FLAG_RETRY)) == 0
                 {
                     if self.be.is_slot_non_null(index) {
                         if let Some(w) = self.be.slot_non_null.get_mut((index as usize) >> 6) {
@@ -196,7 +197,8 @@ impl Live {
             if fast_aside
                 && let Some(index) = known_index
                 && index < limit
-                && (self.be.slot_flags.get(index) & (crate::slotcache::FLAG_HOOK | crate::slotcache::FLAG_IMAGE)) == 0
+                && self.be.stride_owed.is_none()
+                && (self.be.slot_flags.get(index) & (crate::slotcache::FLAG_HOOK | crate::slotcache::FLAG_IMAGE | crate::slotcache::FLAG_RETRY)) == 0
                 && let ResolvedRef::View(v) = resolved
             {
                 let fast = match v {
@@ -221,7 +223,9 @@ impl Live {
                             (1u32, false, true, at, len, entry, typed, d[0])
                         })
                     }
-                    frame::views::ViewRef::Placed { unordered, address, resource, desc: d, .. } if resource[0] == 1 => {
+                    frame::views::ViewRef::Placed { unordered, address, resource, desc: d, .. }
+                        if resource[0] == 1 && (unordered || d[1] != crate::viewdesc::SRV_STRUCTURE) =>
+                    {
                         let (first, num, stride, raw) = crate::viewdesc::buffer(!unordered, d);
                         if first == 0 {
                             let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
