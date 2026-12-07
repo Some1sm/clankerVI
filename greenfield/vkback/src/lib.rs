@@ -209,6 +209,7 @@ struct Pipe {
     vb_floats: u32,
     /// Made for rectangle lists with the geometry stage that completes them (`rect_stage`).
     rect_gs: bool,
+    gfx_flags: Option<pipestate::DrawGfxFlags>,
     /// Shared (cloned per draw), without SPIR-V (only the interface is read after building).
     trs: std::sync::Arc<[Translated]>,
     layout: vk::PipelineLayout,
@@ -2523,7 +2524,8 @@ impl VulkanBackend {
                 for t in &mut trs {
                     t.spirv = Vec::new();
                 }
-                self.built.insert(id, Pipe { pipeline, vb_slots, vb_floats, rect_gs, trs: std::sync::Arc::from(trs), layout, set2_layout, samplers });
+                let gfx_flags = self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()).map(pipestate::DrawGfxFlags::from_state);
+                self.built.insert(id, Pipe { pipeline, vb_slots, vb_floats, rect_gs, gfx_flags, trs: std::sync::Arc::from(trs), layout, set2_layout, samplers });
                 Ok(())
             }
             Err(e) => {
@@ -2815,10 +2817,11 @@ impl VulkanBackend {
             return;
         }
         self.census_draw();
-        let (trs, pipeline, layout, rect_gs, vb_empty) = {
+        let (trs, pipeline, layout, rect_gs, vb_slots, vb_floats, gfx_flags) = {
             let b = &self.built[&id];
-            (std::sync::Arc::clone(&b.trs), b.pipeline, b.layout, b.rect_gs, b.vb_slots.is_empty())
+            (std::sync::Arc::clone(&b.trs), b.pipeline, b.layout, b.rect_gs, b.vb_slots, b.vb_floats, b.gfx_flags)
         };
+        let vb_empty = vb_slots.is_empty();
         // Rectangles (topology 17) without the geometry stage that completes them (`rect_stage`):
         // as victory-gpu's `draw` without one. Direct ones are expanded below; indexed ones are not
         // drawn (draw.rs `draw_indexed`: "indexed rectangles not drawn"); indirect ones are drawn as
@@ -2905,7 +2908,7 @@ impl VulkanBackend {
         if self.rec.topology == 17 && !rect_gs
             && let DrawCall::Draw { vertex_count, start_vertex, .. } = call
         {
-            let (slots, floats) = (self.built[&id].vb_slots, self.built[&id].vb_floats);
+            let (slots, floats) = (vb_slots, vb_floats);
             let n = (vertex_count / 3).min(64);
             if vertex_count / 3 > 64 {
                 // Our expansion's cap, not the console's: the rectangles past 64 are not drawn (rule 32).
@@ -2977,10 +2980,9 @@ impl VulkanBackend {
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
             self.pstate.pipeline = id;
-            self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, vp, sc, &mut self.pstate);
+            self.rec.list_state.record_flags(&self.vk, cb, gfx_flags, topo, call_kind_mesh, vp, sc, &mut self.pstate);
             // Before the vertex binds: a pipeline without dynamic strides in between took them (a mesh
             // draw binds no vertex buffers and counts as one).
-            let vb_slots = self.built[&id].vb_slots;
             self.rec.list_state.set.pipeline(!call_kind_mesh && pipejob::strides_dynamic(vb_slots.len()));
             if !call_kind_mesh {
                 for s in vb_slots.iter() {

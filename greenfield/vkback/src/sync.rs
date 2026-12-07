@@ -818,7 +818,9 @@ impl VulkanBackend {
             self.after_barrier = true;
         }
         // Drained, not taken: both sets keep their capacity from op to op.
-        self.epoch_reads.extend(self.cur_reads.drain());
+        if !self.cur_reads.is_empty() {
+            self.epoch_reads.extend(self.cur_reads.drain());
+        }
         cb
     }
 

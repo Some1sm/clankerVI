@@ -106,8 +106,24 @@ impl DynSet {
 
     fn start(&mut self, cb: vk::CommandBuffer) {
         if self.cb != cb {
-            *self = DynSet { cb, ..Default::default() };
+            self.reset_cb(cb);
         }
+    }
+
+    #[inline]
+    pub fn reset_cb(&mut self, cb: vk::CommandBuffer) {
+        self.cb = cb;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.stencil_ref = None;
+        self.blend = None;
+        self.bounds = None;
+        self.depth_write = None;
+        self.stencil_mask = None;
+        self.input = None;
+        self.vbufs.clear();
+        self.index = None;
+        self.strides_dynamic = false;
     }
 }
 
@@ -213,7 +229,42 @@ pub fn masks_samples(g: &GraphicsState) -> bool {
     g.sample_mask & all != all
 }
 
+/// Precomputed draw-time graphics flags copied onto `Pipe` so hot draws avoid a second hash lookup.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrawGfxFlags {
+    pub depth_write: bool,
+    pub stencil_write_mask: u8,
+    pub strip_cut: bool,
+    pub depth_bounds: bool,
+    pub alpha_to_coverage: bool,
+    pub masks_samples: bool,
+}
+
+impl DrawGfxFlags {
+    #[inline]
+    pub fn from_state(g: &GraphicsState) -> Self {
+        Self {
+            depth_write: g.depth_enable && g.depth_write_mask != 0,
+            stencil_write_mask: g.stencil_write_mask,
+            strip_cut: g.strip_cut != 0,
+            depth_bounds: g.depth_bounds,
+            alpha_to_coverage: g.alpha_to_coverage,
+            masks_samples: masks_samples(g),
+        }
+    }
+}
+
 impl ListState {
+    /// Resets per-list state while preserving dynamic-state vector capacities across lists.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.stencil_ref = 0;
+        self.blend_constants = [1.0; 4];
+        self.depth_bounds = [0.0, 1.0];
+        self.dsv_read_only = (false, false);
+        self.set.reset_cb(vk::CommandBuffer::null());
+    }
+
     /// Records the state for a draw with pipeline state `g`: the dynamic state of
     /// `pipejob::DYNAMIC`, and of `DYNAMIC_INPUT` unless it is a mesh draw. Bounds outside 0..1
     /// are clamped and counted: the device has no VK_EXT_depth_range_unrestricted enabled, and
@@ -221,20 +272,33 @@ impl ListState {
     ///
     /// # Safety
     /// `cb` is recording, inside the draw's rendering pass, with its graphics pipeline bound.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub unsafe fn record(&mut self, dev: &crate::tape::Tape, cb: vk::CommandBuffer, g: Option<&GraphicsState>, topo: vk::PrimitiveTopology, mesh: bool, vp: &[vk::Viewport], sc: &[vk::Rect2D], counts: &mut Counts) {
+        unsafe { self.record_flags(dev, cb, g.map(DrawGfxFlags::from_state), topo, mesh, vp, sc, counts) }
+    }
+
+    /// Hot-path variant of [`Self::record`] taking precomputed `DrawGfxFlags` without heap-allocating viewport/scissor diffs.
+    ///
+    /// # Safety
+    /// `cb` is recording, inside the draw's rendering pass, with its graphics pipeline bound.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record_flags(&mut self, dev: &crate::tape::Tape, cb: vk::CommandBuffer, g: Option<DrawGfxFlags>, topo: vk::PrimitiveTopology, mesh: bool, vp: &[vk::Viewport], sc: &[vk::Rect2D], counts: &mut Counts) {
         let set = &mut self.set;
         set.start(cb);
         unsafe {
-            let vpw: Vec<[u32; 6]> = vp.iter().map(|v| [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits)).collect();
-            if vpw != set.viewports {
+            let vp_changed = set.viewports.len() != vp.len()
+                || set.viewports.iter().zip(vp).any(|(a, b)| *a != [b.x, b.y, b.width, b.height, b.min_depth, b.max_depth].map(f32::to_bits));
+            if vp_changed {
                 dev.cmd_set_viewport_with_count(cb, vp);
-                set.viewports = vpw;
+                set.viewports.clear();
+                set.viewports.extend(vp.iter().map(|b| [b.x, b.y, b.width, b.height, b.min_depth, b.max_depth].map(f32::to_bits)));
             }
-            let scw: Vec<[i32; 4]> = sc.iter().map(|r| [r.offset.x, r.offset.y, r.extent.width as i32, r.extent.height as i32]).collect();
-            if scw != set.scissors {
+            let sc_changed = set.scissors.len() != sc.len()
+                || set.scissors.iter().zip(sc).any(|(a, b)| *a != [b.offset.x, b.offset.y, b.extent.width as i32, b.extent.height as i32]);
+            if sc_changed {
                 dev.cmd_set_scissor_with_count(cb, sc);
-                set.scissors = scw;
+                set.scissors.clear();
+                set.scissors.extend(sc.iter().map(|b| [b.offset.x, b.offset.y, b.extent.width as i32, b.extent.height as i32]));
             }
             if DynSet::changed(&mut set.stencil_ref, self.stencil_ref) {
                 dev.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, self.stencil_ref);
@@ -255,7 +319,7 @@ impl ListState {
             // to vkd3d and puts such a texture in DEPTH_READ (draw.rs:4322 `depth_state`). A graphics pipeline
             // always has its state (make_gfx needs it), so `None` does not reach a draw.
             let (ro_depth, ro_stencil) = self.dsv_read_only;
-            let depth_write = g.is_some_and(|g| g.depth_enable && g.depth_write_mask != 0) && !ro_depth;
+            let depth_write = g.is_some_and(|g| g.depth_write) && !ro_depth;
             let stencil_mask = if ro_stencil { 0 } else { g.map_or(0, |g| u32::from(g.stencil_write_mask)) };
             if DynSet::changed(&mut set.depth_write, depth_write) {
                 dev.cmd_set_depth_write_enable(cb, depth_write);
@@ -266,14 +330,16 @@ impl ListState {
             if ro_depth || ro_stencil {
                 counts.read_only_dsv += 1;
             }
-            let restart = !mesh && restart(g, topo);
+            let restart = !mesh
+                && g.is_some_and(|g| g.strip_cut)
+                && matches!(topo, vk::PrimitiveTopology::LINE_STRIP | vk::PrimitiveTopology::TRIANGLE_STRIP);
             if mesh {
                 set.input = None;
             } else if DynSet::changed(&mut set.input, (topo, restart)) {
                 dev.cmd_set_primitive_topology(cb, topo);
                 dev.cmd_set_primitive_restart_enable(cb, restart);
             }
-            counts.draw(g, restart);
+            counts.draw_flags(g, restart);
         }
     }
 }
@@ -284,7 +350,7 @@ impl ListState {
 #[derive(Default)]
 pub struct Counts {
     pub draws: [u64; 4],
-    pub pipes: [std::collections::HashSet<u64>; 4],
+    pub pipes: [crate::fx::HashSet<u64>; 4],
     pub bounds_calls: u64,
     pub bounds_narrow: u64,
     pub bounds_clamped: u64,
@@ -295,9 +361,10 @@ pub struct Counts {
 }
 
 impl Counts {
-    fn draw(&mut self, g: Option<&GraphicsState>, restart: bool) {
+    #[inline]
+    fn draw_flags(&mut self, g: Option<DrawGfxFlags>, restart: bool) {
         let Some(g) = g else { return };
-        for (i, on) in [g.depth_bounds, g.alpha_to_coverage, masks_samples(g), restart].into_iter().enumerate() {
+        for (i, on) in [g.depth_bounds, g.alpha_to_coverage, g.masks_samples, restart].into_iter().enumerate() {
             if on {
                 self.draws[i] += 1;
                 self.pipes[i].insert(self.pipeline);

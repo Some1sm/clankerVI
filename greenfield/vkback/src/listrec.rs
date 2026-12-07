@@ -255,7 +255,7 @@ impl ListRec {
         self.viewports.clear();
         self.scissors.clear();
         self.topology = DEFAULT_TOPOLOGY;
-        self.list_state = Default::default();
+        self.list_state.reset();
         self.counted_threads = None;
         self.cur_pipeline = pipeline;
     }
