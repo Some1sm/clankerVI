@@ -210,7 +210,7 @@ struct Pipe {
     /// Made for rectangle lists with the geometry stage that completes them (`rect_stage`).
     rect_gs: bool,
     /// Shared (cloned per draw), without SPIR-V (only the interface is read after building).
-    trs: std::sync::Arc<Vec<Translated>>,
+    trs: std::sync::Arc<[Translated]>,
     layout: vk::PipelineLayout,
     set2_layout: vk::DescriptorSetLayout,
     samplers: Vec<vk::Sampler>,
@@ -331,7 +331,7 @@ pub struct VulkanBackend {
     /// `over_line`'s sum of target bytes and when it was taken.
     target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64)>,
     pipelines: HashMap<u64, PipelineInfo>,
-    built: HashMap<u64, Pipe>,
+    built: fx::FxMap<u64, Pipe>,
     heaps: HashMap<u64, Heap>,
     /// The view heaps' (start, end) addresses, for `slot_index` (a lookup per slot read).
     pub(crate) view_heaps: Vec<(u64, u64)>,
@@ -435,7 +435,7 @@ pub struct VulkanBackend {
     strides: Option<Buf>,
     /// `VKB_DBUF0_SENTINEL`: the old resource descriptor buffer, kept, and its canary (desccheck.rs).
     sentinel: Option<(Buf, Buf)>,
-    buffers: HashMap<u64, (u64, u64)>,
+    buffers: fx::FxMap<u64, (u64, u64)>,
     /// slot address -> title address of the buffer view there.
     view_addr: slotcache::Paged<u64>,
     /// View heap slot of the first view over title memory (`flatviews.rs`; user word 0x100).
@@ -575,6 +575,10 @@ pub struct VulkanBackend {
     /// Labels timed lately that no enclosing label has claimed yet, as (start, length) in ns on the
     /// profile clock (`pf_span`): what gives each label its own time.
     prof_open: std::cell::RefCell<Vec<(u64, u64)>>,
+    pub(crate) hot_call_other: std::cell::Cell<u64>,
+    pub(crate) hot_pre_op: std::cell::Cell<u64>,
+    pub(crate) hot_write_view: std::cell::Cell<u64>,
+    pub(crate) hot_draw_dispatch: std::cell::Cell<u64>,
     /// The descriptor bytes of an Execute's index slots, made on a helper thread (`descjob`).
     aside: std::cell::RefCell<descjob::Aside>,
     ts_pool: vk::QueryPool,
@@ -779,7 +783,7 @@ impl VulkanBackend {
                 views_of: HashMap::new(),
                 target_bytes: Default::default(),
                 pipelines: HashMap::new(),
-                built: HashMap::new(),
+                built: Default::default(),
                 heaps: HashMap::new(),
                 view_heaps: Vec::new(),
                 primary_view_heap: (0, 0),
@@ -830,7 +834,7 @@ impl VulkanBackend {
                 zero_buf: None,
                 strides: None,
                 sentinel: None,
-                buffers: HashMap::new(),
+                buffers: Default::default(),
                 view_addr: Default::default(),
                 mem_base: n.min(RAW_TWIN - flatviews::SLOTS - 1),
                 rec: listrec::ListRec::new(),
@@ -923,6 +927,10 @@ impl VulkanBackend {
                 builders: HashSet::default(),
                 prof: Default::default(),
                 prof_open: Default::default(),
+                hot_call_other: Default::default(),
+                hot_pre_op: Default::default(),
+                hot_write_view: Default::default(),
+                hot_draw_dispatch: Default::default(),
                 aside: Default::default(),
                 ts_pool: vk::QueryPool::null(),
                 ts_n: 0,
@@ -1417,7 +1425,7 @@ impl VulkanBackend {
         // Copies of unaligned views the op reads, after the descriptor writes and barriers above.
         self.exact_copy_due(cb);
         self.mark(cb, class);
-        self.pf_count("rec: pre_op (descriptor staging; count only)");
+        self.hot_pre_op.set(self.hot_pre_op.get() + 1);
         cb
     }
 
@@ -1858,13 +1866,28 @@ impl VulkanBackend {
         self.desc_ctx_reset();
     }
 
+    fn flush_hot_prof(&self) {
+        let flush = |cell: &std::cell::Cell<u64>, k: &'static str| {
+            let n = cell.replace(0);
+            if n != 0 {
+                self.pf_span(k, std::time::Duration::ZERO, None, n);
+            }
+        };
+        flush(&self.hot_call_other, "live: call other (queue, device; count only)");
+        flush(&self.hot_pre_op, "rec: pre_op (descriptor staging; count only)");
+        flush(&self.hot_write_view, "be: write_view (descriptor writes; count only)");
+        flush(&self.hot_draw_dispatch, "rec: draw/dispatch recording (incl. pipeline build, pre_op)");
+    }
+
     /// The CPU time profile (`pf`) so far by label: (seconds, count).
     /// The CPU time profile as it stands (a copy of the label list, no merging: `lat::prof_delta` compares two).
     pub fn prof_snap(&self) -> crate::lat::Snap {
+        self.flush_hot_prof();
         self.prof.borrow().clone()
     }
 
     pub fn prof_map(&self) -> BTreeMap<&'static str, (f64, u64)> {
+        self.flush_hot_prof();
         let mut m: BTreeMap<&'static str, (f64, u64)> = BTreeMap::new();
         for l in self.prof.borrow().iter() {
             let e = m.entry(l.k).or_insert((0.0, 0));
@@ -2500,7 +2523,7 @@ impl VulkanBackend {
                 for t in &mut trs {
                     t.spirv = Vec::new();
                 }
-                self.built.insert(id, Pipe { pipeline, vb_slots, vb_floats, rect_gs, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers });
+                self.built.insert(id, Pipe { pipeline, vb_slots, vb_floats, rect_gs, trs: std::sync::Arc::from(trs), layout, set2_layout, samplers });
                 Ok(())
             }
             Err(e) => {
@@ -2769,9 +2792,14 @@ impl VulkanBackend {
     }
 
     fn draw_call(&mut self, call: DrawCall) {
-        let t0 = crate::tick::Tick::now();
-        self.draw_call_inner(call);
-        self.pf("rec: draw/dispatch recording (incl. pipeline build, pre_op)", t0);
+        if crate::lat::on() {
+            let t0 = crate::tick::Tick::now();
+            self.draw_call_inner(call);
+            self.pf("rec: draw/dispatch recording (incl. pipeline build, pre_op)", t0);
+        } else {
+            self.hot_draw_dispatch.set(self.hot_draw_dispatch.get() + 1);
+            self.draw_call_inner(call);
+        }
     }
 
     fn draw_call_inner(&mut self, call: DrawCall) {
@@ -2787,16 +2815,17 @@ impl VulkanBackend {
             return;
         }
         self.census_draw();
-        let trs = self.built[&id].trs.clone();
-        let (pipeline, layout) = (self.built[&id].pipeline, self.built[&id].layout);
+        let (trs, pipeline, layout, rect_gs, vb_empty) = {
+            let b = &self.built[&id];
+            (std::sync::Arc::clone(&b.trs), b.pipeline, b.layout, b.rect_gs, b.vb_slots.is_empty())
+        };
         // Rectangles (topology 17) without the geometry stage that completes them (`rect_stage`):
         // as victory-gpu's `draw` without one. Direct ones are expanded below; indexed ones are not
         // drawn (draw.rs `draw_indexed`: "indexed rectangles not drawn"); indirect ones are drawn as
         // their first triangle when the pipeline has no per-vertex inputs, else not at all
         // (draw.rs `indirect`, `made_rects`).
-        let rect_gs = self.built[&id].rect_gs;
         if self.rec.topology == 17 && !rect_gs && !call_kind_mesh {
-            let inputs = !self.built[&id].vb_slots.is_empty();
+            let inputs = !vb_empty;
             match call {
                 DrawCall::Indexed { .. } => {
                     self.fail("indexed rectangles not drawn (no geometry stage)", || format!("pipeline {id:#x}"));
@@ -3060,9 +3089,14 @@ impl VulkanBackend {
     }
 
     fn dispatch_call(&mut self, direct: Option<(u32, u32, u32)>, indirect: Option<(vk::Buffer, u64)>) {
-        let t0 = crate::tick::Tick::now();
-        self.dispatch_call_inner(direct, indirect);
-        self.pf("rec: draw/dispatch recording (incl. pipeline build, pre_op)", t0);
+        if crate::lat::on() {
+            let t0 = crate::tick::Tick::now();
+            self.dispatch_call_inner(direct, indirect);
+            self.pf("rec: draw/dispatch recording (incl. pipeline build, pre_op)", t0);
+        } else {
+            self.hot_draw_dispatch.set(self.hot_draw_dispatch.get() + 1);
+            self.dispatch_call_inner(direct, indirect);
+        }
     }
 
     fn dispatch_call_inner(&mut self, direct: Option<(u32, u32, u32)>, indirect: Option<(vk::Buffer, u64)>) {
@@ -3076,8 +3110,10 @@ impl VulkanBackend {
             self.fail("compute pipeline unavailable", || e.to_string());
             return;
         }
-        let tr = self.built[&id].trs.clone();
-        let (pipeline, layout) = (self.built[&id].pipeline, self.built[&id].layout);
+        let (tr, pipeline, layout) = {
+            let b = &self.built[&id];
+            (std::sync::Arc::clone(&b.trs), b.pipeline, b.layout)
+        };
         if self.builders.contains(&id) {
             self.rt_dispatch(id, direct);
         }

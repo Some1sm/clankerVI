@@ -593,7 +593,7 @@ impl Live {
         };
         if label.is_empty() {
             self.call_inner(seq, this, &rec.call, slots, lists);
-            self.be.pf_count("live: call other (queue, device; count only)");
+            self.be.hot_call_other.set(self.be.hot_call_other.get() + 1);
         } else {
             let t0 = crate::tick::Tick::now();
             self.call_inner(seq, this, &rec.call, slots, lists);
@@ -1014,6 +1014,9 @@ impl Live {
 
     fn run_list_inner(&mut self, list: u64, calls: &[Rec], picks: impl Iterator<Item = (usize, bool)>) {
         use Stage::*;
+        let (ps, pe) = self.be.primary_view_heap();
+        self.slot_cache.set_primary(ps, pe);
+        let lat_on = crate::lat::on();
         let mut slot_reads_dur = std::time::Duration::ZERO;
         let mut slot_reads_n = 0u64;
         for (i, with_slots) in picks {
@@ -1049,9 +1052,13 @@ impl Live {
             let seq = c.seq;
             self.be.tick(seq);
             if with_slots && !c.slots.is_empty() {
-                let t_slots = crate::tick::Tick::now();
-                self.slot_reads_inner(&c.slots, seq);
-                slot_reads_dur += t_slots.elapsed();
+                if lat_on {
+                    let t_slots = crate::tick::Tick::now();
+                    self.slot_reads_inner(&c.slots, seq);
+                    slot_reads_dur += t_slots.elapsed();
+                } else {
+                    self.slot_reads_inner(&c.slots, seq);
+                }
                 slot_reads_n += 1;
             }
             let be = &mut self.be;

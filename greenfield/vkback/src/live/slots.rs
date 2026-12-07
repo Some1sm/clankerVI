@@ -223,6 +223,6 @@ impl Live {
         if index_slots {
             self.ev_counts[8] += not_view;
         }
-        self.be.pf_count_n("be: write_view (descriptor writes; count only)", written);
+        self.be.hot_write_view.set(self.be.hot_write_view.get() + written);
     }
 }
