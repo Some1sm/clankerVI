@@ -737,7 +737,7 @@ impl Live {
                 // victory-gpu: what a queue still holds at a present runs now, whatever it waits
                 // for (a wait is not kept across frames).
                 let t0 = crate::tick::Tick::now();
-                self.release(true);
+                self.release_inner(true, Some(this));
                 self.be.pf("present: release what queues hold behind waits", t0);
                 crate::lat::ev("present", self.stats.presents + 1, 0);
                 // The presenter's blit and vkQueuePresent follow the frame's work on the submission
@@ -888,9 +888,14 @@ impl Live {
         false
     }
 
-    /// victory-gpu `queue::release_held`: runs what queues hold as far as their waits are met
-    /// (`all`: all of it), each queue's in order, until nothing moves.
     fn release(&mut self, all: bool) {
+        self.release_inner(all, None);
+    }
+
+    /// victory-gpu `queue::release_held`: runs what queues hold as far as their waits are met
+    /// (`all`: all of it), each queue's in order, until nothing moves. `wait_remap_queue`: only
+    /// block synchronously on a deferred page-mapping copy when `all` and it blocks that queue.
+    fn release_inner(&mut self, all: bool, wait_remap_queue: Option<u64>) {
         if self.held.values().all(|h| h.is_empty()) {
             return;
         }
@@ -900,7 +905,7 @@ impl Live {
             for q in queues {
                 loop {
                     if matches!(self.held.get(&q).and_then(|h| h.front()), Some(Held::Remap { .. })) {
-                        if !self.remap_front(q, all) {
+                        if !self.remap_front(q, all && wait_remap_queue == Some(q)) {
                             break;
                         }
                         moved = true;
