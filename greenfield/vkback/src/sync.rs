@@ -365,10 +365,10 @@ fn map_d3d_sync(sync: u32) -> vk::PipelineStageFlags2 {
     const COPY: u32 = 0x200;
     const RESOLVE: u32 = 0x400;
     const EXECUTE_INDIRECT: u32 = 0x800;
-    const ALL_SHADING: u32 = 0x2000;
-    const NON_PIXEL_SHADING: u32 = 0x4000;
-    const CLEAR_UAV: u32 = 0x10000;
-    const AS: u32 = 0x400000 | 0x800000;
+    const ALL_SHADING: u32 = 0x1000;
+    const NON_PIXEL_SHADING: u32 = 0x2000;
+    const CLEAR_UAV: u32 = 0x8000;
+    const AS: u32 = 0x800000 | 0x1000000;
     let known = ALL
         | DRAW
         | INDEX_INPUT
@@ -393,7 +393,7 @@ fn map_d3d_sync(sync: u32) -> vk::PipelineStageFlags2 {
         out |= S::ALL_GRAPHICS;
     }
     if sync & INDEX_INPUT != 0 {
-        out |= S::INDEX_INPUT;
+        out |= S::VERTEX_INPUT;
     }
     if sync & VERTEX_SHADING != 0 {
         out |= S::VERTEX_SHADER
@@ -640,7 +640,11 @@ pub(crate) fn d3d_barrier_group_scope(g: &[BarrierGroup]) -> Option<BarrierDeman
             }
             needed = true;
             dst_stage |= map_d3d_sync(sync[1]);
-            dst_access |= map_d3d_access(access[1]);
+            dst_access |= if access[1] == 0x8000_0000 {
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
+            } else {
+                map_d3d_access(access[1])
+            };
             match res {
                 Some(id) if id != 0 && !global => resources.push(id),
                 _ => global = true,
@@ -1225,5 +1229,49 @@ mod tests {
         assert!(a.contains(vk::AccessFlags2::INDIRECT_COMMAND_READ));
         assert!(a.contains(vk::AccessFlags2::UNIFORM_READ));
         assert!(a.contains(vk::AccessFlags2::SHADER_READ));
+    }
+
+    #[test]
+    fn d3d12_barrier_sync_constants_and_no_access_dst_map_accurately() {
+        let g = [BarrierGroup {
+            kind: 2,
+            barriers: vec![
+                GroupBarrier::Buffer {
+                    resource: 1,
+                    sync: [0x80, 0x1000], // COMPUTE_SHADING -> ALL_SHADING (0x1000)
+                    access: [0x10, 0x80], // UNORDERED_ACCESS -> SHADER_RESOURCE
+                    offset: 0,
+                    size: u64::MAX,
+                },
+                GroupBarrier::Buffer {
+                    resource: 2,
+                    sync: [0x80, 0x2000], // COMPUTE_SHADING -> NON_PIXEL_SHADING (0x2000)
+                    access: [0x10, 0x80],
+                    offset: 0,
+                    size: u64::MAX,
+                },
+                GroupBarrier::Buffer {
+                    resource: 3,
+                    sync: [0x80, 0x8000], // COMPUTE_SHADING -> CLEAR_UAV (0x8000)
+                    access: [0x10, 0x8000_0000], // -> NO_ACCESS (must keep MEMORY_READ|WRITE)
+                    offset: 0,
+                    size: u64::MAX,
+                },
+                GroupBarrier::Buffer {
+                    resource: 4,
+                    sync: [0x200, 0x4], // COPY -> INDEX_INPUT / INPUT_ASSEMBLER (0x4)
+                    access: [0x400, 0x1], // COPY_DEST -> VERTEX_BUFFER
+                    offset: 0,
+                    size: u64::MAX,
+                },
+            ],
+        }];
+        let (s, a) = d3d_barrier_group_dst(&g).unwrap();
+        assert!(!s.contains(vk::PipelineStageFlags2::ALL_COMMANDS));
+        assert!(s.contains(vk::PipelineStageFlags2::ALL_GRAPHICS));
+        assert!(s.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(s.contains(vk::PipelineStageFlags2::VERTEX_INPUT));
+        assert!(s.contains(vk::PipelineStageFlags2::ALL_TRANSFER));
+        assert!(a.contains(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE));
     }
 }
