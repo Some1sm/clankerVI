@@ -956,7 +956,6 @@ fn heap_buffer_pass(
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
     }
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1004,7 +1003,7 @@ fn heap_buffer_pass(
             slots = slots.len(),
             views,
             copies = spans.len(),
-            mb = bytes >> 20,
+            mb = spans.values().map(|s| s.2 - s.1).sum::<u64>() >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
         );

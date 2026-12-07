@@ -2933,15 +2933,14 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let old = give_back(&self.next, &self.kept, self.count, self.dynamic, at, n, |given| {
             self.free
                 .fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long
                 .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        });
+        for old in old {
+            crate::host::retire_resource(old);
         }
     }
 
@@ -5295,6 +5294,40 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
+}
+
+/// Marks dynamic slots `at..at + n` (starting at `base` in `kept`) free and takes their kept
+/// resources while `next` is held and the slots still read taken (`give_back`).
+fn give_back<T>(
+    next: &std::sync::Mutex<(u32, Vec<bool>)>,
+    kept: &[std::sync::Mutex<Option<T>>],
+    base: u32,
+    dynamic: u32,
+    at: u32,
+    n: u32,
+    given: impl FnOnce(u32),
+) -> Vec<T> {
+    let mut old = Vec::new();
+    let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at.saturating_add(n).min(dynamic) as usize;
+    if let Some(slots) = guard.1.get_mut(at as usize..end) {
+        let mut count = 0u32;
+        for (i, taken) in slots.iter_mut().enumerate() {
+            if !*taken {
+                continue;
+            }
+            count += 1;
+            let index = (base as usize).saturating_add(at as usize + i);
+            if let Some(slot) = kept.get(index)
+                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                old.push(resource);
+            }
+            *taken = false;
+        }
+        given(count);
+    }
+    old
 }
 
 #[cfg(test)]

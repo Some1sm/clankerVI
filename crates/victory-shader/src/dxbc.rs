@@ -19,7 +19,8 @@ impl FourCC {
     pub const DXIL: FourCC = FourCC(*b"DXIL");
     /// Native code another compiler made, in place of `DXIL` (VIctory upstream 0b35b7f).
     pub const ACCC: FourCC = FourCC(*b"ACCC");
-    pub(crate) const PSV0: FourCC = FourCC(*b"PSV0");
+    pub const RTS0: FourCC = FourCC(*b"RTS0");
+    pub const PSV0: FourCC = FourCC(*b"PSV0");
     pub(crate) const ISG1: FourCC = FourCC(*b"ISG1");
     pub(crate) const OSG1: FourCC = FourCC(*b"OSG1");
     /// Per-primitive outputs of a mesh shader.

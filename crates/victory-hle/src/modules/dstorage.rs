@@ -441,6 +441,16 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Maximum smaller requests that may bypass a blocked minimum-virtual-time
+/// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
+const MAX_HOL_BYPASS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct BlockedWinner {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -452,6 +462,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
+    blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -501,6 +513,37 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    parallelism.max(1).min(memory_cap(ram_gib))
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -516,6 +559,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    blocked: None,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -531,7 +575,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = logical.min(WORKERS);
+        let default_workers = dstorage_workers_for(total_ram_gib(), logical.min(WORKERS).max(logical));
+        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default_workers, |w| w.clamp(1, 64));
         let priority = -1;
         let started = (0..workers)
             .filter(|i| {
@@ -762,23 +810,80 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). If the winning lane's
+    /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
+    /// smaller front requests from other lanes to bypass, then pauses bypasses
+    /// until in-flight staging drains enough for the blocked winner (or
+    /// `staged == 0` for oversized requests).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, _)| *seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
         }
-        lane.reads.pop_front();
+
+        let clock = self.clock;
+        let staged = self.staged;
+        let staging = self.staging;
+        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+
+        let (_, winner_id, winner_seq, winner_staging) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (seq, Read { request, .. }) = l.reads.front()?;
+                Some((key(l, *seq), id, *seq, staging_bytes(request)))
+            })
+            .min_by_key(|&(k, _, _, _)| k)?;
+
+        let id = if fits(winner_staging) {
+            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                self.blocked = None;
+            }
+            winner_id
+        } else {
+            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                self.blocked = Some(BlockedWinner {
+                    lane: winner_id,
+                    seq: winner_seq,
+                    bypasses,
+                });
+            }
+            if bypasses >= MAX_HOL_BYPASS {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            }
+            let Some(bypass_id) = self
+                .lanes
+                .iter()
+                .filter_map(|(&id, l)| {
+                    let (seq, Read { request, .. }) = l.reads.front()?;
+                    fits(staging_bytes(request)).then_some((key(l, *seq), id))
+                })
+                .min_by_key(|&(k, _)| k)
+                .map(|(_, id)| id)
+            else {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            };
+            if let Some(blocked) = &mut self.blocked {
+                blocked.bypasses += 1;
+            }
+            bypass_id
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -2109,6 +2214,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2355,5 +2461,100 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn dstorage_workers_are_capped_by_installed_memory() {
+        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(23), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
+        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
+        assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 4), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn start_bypasses_head_of_line_blocking_and_prevents_starvation() {
+        let mut l = lanes(16 << 20);
+        l.lanes.insert(1, Lane::new(1, 32));
+        l.lanes.insert(2, Lane::new(0, 64));
+
+        // 1. Oversized first request (> staging) still allowed when staged == 0.
+        read(&mut l, 1, ZLIB, 20 << 20);
+        l.submit(1, false);
+        let large = l.start().expect("first large request allowed");
+        assert_eq!(large.lane, 1);
+        assert_eq!(l.staged, 20 << 20);
+        l.finish(&large, Ok(()));
+        assert_eq!(l.staged, 0);
+
+        // 2. Hold 10 MiB in flight; high-priority lane 1 wants 12 MiB (doesn't fit),
+        // normal-priority lane 2 wants 4 MiB (fits) -> lane 2 bypasses HoL block.
+        read(&mut l, 2, ZLIB, 10 << 20);
+        l.submit(2, false);
+        let hold = l.start().expect("10 MiB hold starts");
+        assert_eq!(l.staged, 10 << 20);
+
+        read(&mut l, 1, ZLIB, 12 << 20);
+        l.submit(1, false);
+        read(&mut l, 2, ZLIB, 4 << 20);
+        l.submit(2, false);
+
+        let small = l.start().expect("smaller lane 2 bypasses HoL");
+        assert_eq!(small.lane, 2);
+        assert_eq!(l.staged, 14 << 20);
+        assert!(!l.starved);
+
+        assert!(l.start().is_none());
+        assert!(l.starved);
+
+        l.finish(&hold, Ok(()));
+        l.finish(&small, Ok(()));
+        assert_eq!(l.staged, 0);
+        let now_fits = l.start().expect("lane 1 fits after drain");
+        assert_eq!(now_fits.lane, 1);
+        l.finish(&now_fits, Ok(()));
+
+        // 3. Sustained small requests stop after MAX_HOL_BYPASS so winner cannot starve.
+        let mut l = lanes(16 << 20);
+        l.lanes.insert(1, Lane::new(1, 32));
+        l.lanes.insert(2, Lane::new(0, 64));
+        read(&mut l, 2, ZLIB, 10 << 20);
+        l.submit(2, false);
+        let hold = l.start().expect("hold starts");
+        read(&mut l, 1, ZLIB, 12 << 20);
+        l.submit(1, false);
+        for _ in 0..8 {
+            read(&mut l, 2, ZLIB, 2 << 20);
+        }
+        l.submit(2, false);
+
+        let mut bypasses = 0usize;
+        for _ in 0..(MAX_HOL_BYPASS + 4) {
+            if let Some(job) = l.start() {
+                assert_eq!(job.lane, 2);
+                bypasses += 1;
+                l.finish(&job, Ok(()));
+            } else {
+                assert!(l.starved);
+                break;
+            }
+        }
+        assert_eq!(bypasses, MAX_HOL_BYPASS);
+        l.finish(&hold, Ok(()));
+        assert_eq!(l.staged, 0);
+        let winner = l.start().expect("blocked winner starts after hold finishes");
+        assert_eq!(winner.lane, 1);
+        l.finish(&winner, Ok(()));
     }
 }

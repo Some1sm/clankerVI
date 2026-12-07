@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -326,6 +327,9 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Persistent scratch buffers reused across decoded frames and flushes.
+    scratch: Vec<i16>,
+    frame_buf: Vec<u8>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -422,9 +426,12 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        let channels = context.channels();
         *slot = Some(Voice {
             decoder: None,
-            pcm: VecDeque::new(),
+            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
+            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
+            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -528,11 +535,25 @@ fn pump(context: Context, voice: &mut Voice) {
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
             return;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-            pair.copy_from_slice(&sample.to_le_bytes());
+        let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
+        let (s0, s1) = voice.pcm.as_slices();
+        let n0 = take.min(s0.len());
+        let n1 = take - n0;
+        let dst = out.as_chunks_mut::<2>().0;
+        let mut peak = voice.trace.peak;
+        for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
+            peak = peak.max(sample.saturating_abs());
+            *dst_pair = sample.to_le_bytes();
         }
+        for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+            peak = peak.max(sample.saturating_abs());
+            *dst_pair = sample.to_le_bytes();
+        }
+        if take < SAMPLES_PER_BLOCK {
+            dst[take..].fill([0, 0]);
+        }
+        voice.trace.peak = peak;
+        voice.pcm.drain(..take);
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
@@ -558,9 +579,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.scratch.clear();
+                decoder.flush(&mut voice.scratch);
+                voice.pcm.extend(&voice.scratch);
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -584,7 +605,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -593,15 +614,15 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.scratch.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.frame_buf[..voice.frame_buf.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
@@ -616,7 +637,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -624,9 +645,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.scratch.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.scratch[skip..]);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -670,20 +691,32 @@ fn dump_input(index: u32, context: Context) {
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("victory XMA decoder".into())
-                .spawn(|| {
-                    loop {
-                        xma().pump();
+    static PARKED: AtomicBool = AtomicBool::new(false);
+    static DIRTY: AtomicBool = AtomicBool::new(false);
+    let thread = DECODER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("victory XMA decoder".into())
+            .spawn(|| {
+                loop {
+                    DIRTY.store(false, Ordering::SeqCst);
+                    xma().pump();
+                    if DIRTY.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    PARKED.store(true, Ordering::SeqCst);
+                    if !DIRTY.load(Ordering::SeqCst) {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                    PARKED.store(false, Ordering::Release);
+                }
+            })
+            .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+    });
+    DIRTY.store(true, Ordering::SeqCst);
+    if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
+        thread.unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -836,10 +869,14 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if command < 64 {
+        let bit = 1u64 << command;
+        if SEEN.load(Ordering::Relaxed) & bit == 0
+            && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0
+        {
+            tracing::info!(command, "first coprocessor command of this kind");
+        }
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
@@ -1295,6 +1332,8 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            scratch: Vec::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {

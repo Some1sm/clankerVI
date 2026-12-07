@@ -94,6 +94,7 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod shader_replace;
 #[cfg(windows)]
 mod shadow;
 pub(crate) mod signature;

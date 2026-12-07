@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -188,15 +188,8 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
         Ok(1) => {
             #[cfg(windows)]
             crate::record::gone(this as *const ());
-            let address = this as usize;
-            let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
-            {
-                let mut data = private_data();
-                // An object's IDs are contiguous in key order. Seek directly to
-                // them so releases don't visit private data held by other objects.
-                while let Some((&key, _)) = data.range(keys.clone()).next() {
-                    data.remove(&key);
-                }
+            if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
+                remove_private_data(this as usize);
             }
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
@@ -209,9 +202,23 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
+static PRIVATE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remove_private_data(address: usize) {
+    let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
+    let mut data = private_data();
+    let mut removed = false;
+    while let Some((&key, _)) = data.range(keys.clone()).next() {
+        data.remove(&key);
+        removed = true;
+    }
+    if removed {
+        PRIVATE_LEN.store(data.len(), Ordering::Release);
+    }
 }
 
 extern "system" fn get_private_data(
@@ -224,6 +231,10 @@ extern "system" fn get_private_data(
     let (Some(id), Some(size)) = (unsafe { (id.as_ref(), size.as_mut()) }) else {
         return E_INVALIDARG;
     };
+    if PRIVATE_LEN.load(Ordering::Acquire) == 0 {
+        *size = 0;
+        return NOT_FOUND;
+    }
     let map = private_data();
     let Some(value) = map.get(&(this as usize, *id)) else {
         *size = 0;
@@ -261,6 +272,7 @@ extern "system" fn set_private_data(
         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
         map.insert((this as usize, id), value.to_vec());
     }
+    PRIVATE_LEN.store(map.len(), Ordering::Release);
     S_OK
 }
 
@@ -275,6 +287,9 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
 
 /// The object methods' name setter: names only reach our log.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return S_OK;
+    }
     let name = if name.is_null() {
         String::new()
     } else {

@@ -361,6 +361,11 @@ impl HostShader {
     }
 }
 
+/// Computes the D3D12 DXBC container digest over bytes `20..`.
+pub fn container_digest(container: &[u8]) -> [u8; 16] {
+    container::hash(&container[20..])
+}
+
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {

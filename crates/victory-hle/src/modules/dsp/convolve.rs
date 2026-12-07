@@ -22,8 +22,10 @@ const TRAILER: u32 = 0xFFFF_ACE1;
 
 /// A complex radix-2 FFT of 2048 points.
 struct Fft {
-    cos: Vec<f32>,
-    sin: Vec<f32>,
+    fwd_re: Vec<f32>,
+    fwd_im: Vec<f32>,
+    inv_re: Vec<f32>,
+    inv_im: Vec<f32>,
     rev: Vec<u16>,
 }
 
@@ -34,14 +36,67 @@ fn fft() -> &'static Fft {
         let rev = (0..N)
             .map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16)
             .collect();
-        let (cos, sin) = (0..N / 2)
-            .map(|k| {
-                let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
-                (a.cos() as f32, a.sin() as f32)
-            })
-            .unzip();
-        Fft { cos, sin, rev }
+        let mut fwd_re = Vec::with_capacity(N - 1);
+        let mut fwd_im = Vec::with_capacity(N - 1);
+        let mut inv_re = Vec::with_capacity(N - 1);
+        let mut inv_im = Vec::with_capacity(N - 1);
+        let mut half = 1usize;
+        while half < N {
+            let len = (half << 1) as f64;
+            for k in 0..half {
+                let a = 2.0 * std::f64::consts::PI * (k as f64) / len;
+                let (sin, cos) = a.sin_cos();
+                let (c, s) = (cos as f32, sin as f32);
+                fwd_re.push(c);
+                fwd_im.push(-s);
+                inv_re.push(c);
+                inv_im.push(s);
+            }
+            half <<= 1;
+        }
+        Fft {
+            fwd_re,
+            fwd_im,
+            inv_re,
+            inv_im,
+            rev,
+        }
     })
+}
+
+#[inline(always)]
+fn fft_butterfly_block(
+    are: &mut [f32],
+    aim: &mut [f32],
+    bre: &mut [f32],
+    bim: &mut [f32],
+    wr: &[f32],
+    wi: &[f32],
+) {
+    let len = are
+        .len()
+        .min(aim.len())
+        .min(bre.len())
+        .min(bim.len())
+        .min(wr.len())
+        .min(wi.len());
+    let are = &mut are[..len];
+    let aim = &mut aim[..len];
+    let bre = &mut bre[..len];
+    let bim = &mut bim[..len];
+    let wr = &wr[..len];
+    let wi = &wi[..len];
+    for k in 0..len {
+        let (ar, ai) = (are[k], aim[k]);
+        let (br, bi) = (bre[k], bim[k]);
+        let (cr, ci) = (wr[k], wi[k]);
+        let tr = br * cr - bi * ci;
+        let ti = br * ci + bi * cr;
+        are[k] = ar + tr;
+        aim[k] = ai + ti;
+        bre[k] = ar - tr;
+        bim[k] = ai - ti;
+    }
 }
 
 impl Fft {
@@ -54,23 +109,46 @@ impl Fft {
                 im.swap(i, j);
             }
         }
-        let sign = if inverse { -1.0 } else { 1.0 };
-        let mut len = 2;
-        while len <= N {
-            let half = len / 2;
-            let step = N / len;
-            for start in (0..N).step_by(len) {
-                for k in 0..half {
-                    let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + half);
-                    let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
-                    re[b] = re[a] - br;
-                    im[b] = im[a] - bi;
-                    re[a] += br;
-                    im[a] += bi;
-                }
+        let (tw_re, tw_im) = if inverse {
+            (self.inv_re.as_slice(), self.inv_im.as_slice())
+        } else {
+            (self.fwd_re.as_slice(), self.fwd_im.as_slice())
+        };
+        // Stage 0 (half = 1): twiddle is (1.0, 0.0).
+        for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
+            let (ar, br) = (rc[0], rc[1]);
+            let (ai, bi) = (ic[0], ic[1]);
+            rc[0] = ar + br;
+            rc[1] = ar - br;
+            ic[0] = ai + bi;
+            ic[1] = ai - bi;
+        }
+        // Stage 1 (half = 2): two butterflies per 4-element block.
+        let (c0r, c0i, c1r, c1i) = (tw_re[1], tw_im[1], tw_re[2], tw_im[2]);
+        for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+            let (t0r, t0i) = (rc[2] * c0r - ic[2] * c0i, rc[2] * c0i + ic[2] * c0r);
+            let (t1r, t1i) = (rc[3] * c1r - ic[3] * c1i, rc[3] * c1i + ic[3] * c1r);
+            let (a0r, a0i, a1r, a1i) = (rc[0], ic[0], rc[1], ic[1]);
+            rc[0] = a0r + t0r;
+            ic[0] = a0i + t0i;
+            rc[2] = a0r - t0r;
+            ic[2] = a0i - t0i;
+            rc[1] = a1r + t1r;
+            ic[1] = a1i + t1i;
+            rc[3] = a1r - t1r;
+            ic[3] = a1i - t1i;
+        }
+        let mut half = 4usize;
+        while half < N {
+            let step = half << 1;
+            let wr = &tw_re[(half - 1)..(half - 1 + half)];
+            let wi = &tw_im[(half - 1)..(half - 1 + half)];
+            for (rc, ic) in re.chunks_exact_mut(step).zip(im.chunks_exact_mut(step)) {
+                let (are, bre) = rc.split_at_mut(half);
+                let (aim, bim) = ic.split_at_mut(half);
+                fft_butterfly_block(are, aim, bre, bim, wr, wi);
             }
-            len *= 2;
+            half = step;
         }
     }
 }
@@ -135,7 +213,11 @@ impl Convolver {
         } else {
             0
         };
-        self.head = (self.head + 1) % self.parts;
+        self.head = if self.head + 1 == self.parts {
+            0
+        } else {
+            self.head + 1
+        };
         let slot = self.head * B;
         if silent {
             self.x_re[slot..slot + B].fill(0.0);
@@ -154,17 +236,29 @@ impl Convolver {
             self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
             self.x_im[slot..slot + B].copy_from_slice(&im[..B]);
         }
-        // sum over k of X[t-k] * H[k]
+        // sum over k of X[t-k] * H[k] without modular indexing per partition.
+        let split = slot + B;
+        let (x_re_first, x_re_second) = self.x_re.split_at(split);
+        let (x_im_first, x_im_second) = self.x_im.split_at(split);
+        let (h_re_first, h_re_second) = self.h_re.split_at(split);
+        let (h_im_first, h_im_second) = self.h_im.split_at(split);
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
-        for k in 0..self.parts {
-            let x = ((self.head + self.parts - k) % self.parts) * B;
-            let h = k * B;
-            let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
-            let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
-            for bin in 0..B {
-                yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+        for (xr_slice, xi_slice, hr_slice, hi_slice) in [
+            (x_re_first, x_im_first, h_re_first, h_im_first),
+            (x_re_second, x_im_second, h_re_second, h_im_second),
+        ] {
+            for (((xr, xi), hr), hi) in xr_slice
+                .chunks_exact(B)
+                .rev()
+                .zip(xi_slice.chunks_exact(B).rev())
+                .zip(hr_slice.chunks_exact(B))
+                .zip(hi_slice.chunks_exact(B))
+            {
+                for bin in 0..B {
+                    yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+                    yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+                }
             }
         }
         // the spectrum of a real signal: the upper half mirrors the lower (Nyquist bin stays 0)

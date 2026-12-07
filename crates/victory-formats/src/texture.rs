@@ -267,6 +267,8 @@ pub struct Layout {
     pub desc: Desc,
     /// Block dimensions in elements (linear: the pitch alignment, 1, 1).
     pub block: [u32; 3],
+    /// `log2(block[i])` cached for shift/mask coordinate math.
+    block_log2: [u8; 3],
     /// 3D blocks span `block[2]` depth slices (GFX10 3D `S` and `D` modes).
     pub thick: bool,
     /// Array slices, depth slabs of `block[2]` slices (thick), or depth
@@ -372,6 +374,7 @@ impl Layout {
         Layout {
             desc: d,
             block: [align, 1, 1],
+            block_log2: [align.trailing_zeros() as u8, 0, 0],
             thick: false,
             slices: d.depth,
             slice_size: offset,
@@ -570,6 +573,11 @@ impl Layout {
         Layout {
             desc: d,
             block,
+            block_log2: [
+                block[0].trailing_zeros() as u8,
+                block[1].trailing_zeros() as u8,
+                block[2].trailing_zeros() as u8,
+            ],
             thick,
             slices,
             slice_size,
@@ -599,7 +607,8 @@ impl Layout {
     /// depth slice).
     fn split(&self, z: u32) -> (u32, u32) {
         if self.thick {
-            (z / self.block[2], z % self.block[2])
+            let bz = self.block_log2[2];
+            (z >> bz, z & ((1 << bz) - 1))
         } else {
             (z, 0)
         }
@@ -637,12 +646,12 @@ impl Layout {
     /// base swizzle). `z` is the array slice or depth slice: thick blocks
     /// take its bits inside the block, the XOR modes its bits above too.
     fn row(&self, flips: &Flips, m: &Mip, y: u32, z: u32) -> (u64, u32) {
-        let [bw, bh, _] = self.block;
+        let [bw_l2, bh_l2, _] = self.block_log2;
         let log2 = self.alignment.trailing_zeros();
         // In the tail the pattern of the shifted position gives the mip's
         // offset inside the tail block.
         let y = y + m.tail.map_or(0, |t| t.y);
-        let blocks = u64::from(y / bh) * u64::from(m.pitch / bw);
+        let blocks = u64::from(y >> bh_l2) * u64::from(m.pitch >> bw_l2);
         let xor = flip(&flips[1], y) ^ flip(&flips[2], z) ^ self.xor;
         (blocks << log2, xor)
     }
@@ -651,9 +660,9 @@ impl Layout {
     /// the bits the column flips inside the block. A row's XOR applies to
     /// the low bits alone, so it combines with this by XOR.
     fn column(&self, flips: &Flips, m: &Mip, x: u32) -> u64 {
-        let bw = self.block[0];
+        let bw_l2 = self.block_log2[0];
         let x = x + m.tail.map_or(0, |t| t.x);
-        (u64::from(x / bw) << self.alignment.trailing_zeros()) | u64::from(flip(&flips[0], x))
+        (u64::from(x >> bw_l2) << self.alignment.trailing_zeros()) | u64::from(flip(&flips[0], x))
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
@@ -779,13 +788,30 @@ impl Layout {
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
+        let Some(flips) = &self.flips else {
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in 0..m.height {
+                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+                }
+            }
+            return Ok(());
+        };
         // The row and slice add whole blocks to every column and XOR the same
         // bits into each block offset, so the same runs repeat on every row,
         // including mip tails: no run reaches the lowest bit a row may flip,
         // since that bit is the row's own, which no column sets (checked for
         // every pattern by `rows_flip_a_low_bit_of_their_own`).
-        let mut runs = Vec::new();
-        if let Some(flips) = &self.flips {
+        thread_local! {
+            static RUNS: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        RUNS.with(|runs| {
+            let mut runs = runs.borrow_mut();
+            runs.clear();
             let mut first_linear = 0;
             let mut first_tiled = self.column(flips, m, 0) as usize;
             for x in 1..m.width {
@@ -798,59 +824,60 @@ impl Layout {
                 }
             }
             runs.push((first_tiled, first_linear, bytes - first_linear));
-        }
-        // A mip can end partway through the last run. Check the other runs
-        // once so each row can copy them as fixed-size chunks.
-        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-            body.iter()
-                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-        });
-        for z in 0..depth {
-            let (s, _) = self.split(first + z);
-            let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                let Some(flips) = &self.flips else {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                    continue;
-                };
-                let (row, xor) = self.row(flips, m, y, first + z);
-                let mut tiled_row = (base + row) as usize;
-                let columns = flips[0].iter().fold(0, |a, &f| a | f);
-                if xor & columns == 0 {
-                    // No column sets the bits the row flips: they add.
-                    tiled_row += xor as usize;
-                }
-                if xor & columns != 0 {
-                    // XOR modes: the row flips bits the columns set too.
-                    for &(tiled, linear, len) in &runs {
-                        copy_run::<DETILE>(
-                            src,
-                            dst,
-                            tiled_row + (tiled ^ xor as usize),
-                            linear_row + linear,
-                            len,
-                        );
+            // A mip can end partway through the last run. Check the other runs
+            // once so each row can copy them as fixed-size chunks.
+            let (body, last) = runs.split_at(runs.len().saturating_sub(1));
+            let chunk_size = body.first().map(|run| run.2).filter(|&size| {
+                body.iter()
+                    .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+            });
+            let columns = flips[0].iter().fold(0, |a, &f| a | f);
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in 0..m.height {
+                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let (row, xor) = self.row(flips, m, y, first + z);
+                    let mut tiled_row = (base + row) as usize;
+                    if xor & columns == 0 {
+                        // No column sets the bits the row flips: they add.
+                        tiled_row += xor as usize;
                     }
-                } else {
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                    if xor & columns != 0 {
+                        // XOR modes: the row flips bits the columns set too.
+                        for &(tiled, linear, len) in runs.iter() {
+                            copy_run::<DETILE>(
+                                src,
+                                dst,
+                                tiled_row + (tiled ^ xor as usize),
+                                linear_row + linear,
+                                len,
+                            );
                         }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                    } else {
+                        match chunk_size {
+                            Some(8) if tiled_row.is_multiple_of(8) => {
+                                copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(16) if tiled_row.is_multiple_of(16) => {
+                                copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(32) if tiled_row.is_multiple_of(32) => {
+                                copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(64) if tiled_row.is_multiple_of(64) => {
+                                copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(128) if tiled_row.is_multiple_of(128) => {
+                                copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
                         }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                        copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                 }
             }
-        }
+        });
         Ok(())
     }
 }
@@ -1450,7 +1477,7 @@ mod tests {
             Some(Tail {
                 offset: 32768,
                 x: 32,
-                y: 0
+                y: 0,
             })
         );
         assert_eq!(l.offset(1, 0, 0, 0), Ok(32768));
@@ -2134,6 +2161,42 @@ mod tests {
                     linear.len() as f64 / secs / 1e6
                 );
             }
+        }
+    }
+
+    #[test]
+    fn block_log2_matches_block_and_tile_detile_round_trips() {
+        for (dim, swizzle, bpe, width, height, depth) in [
+            (Dimension::Tex2d, Swizzle::LINEAR, 4, 37, 19, 1),
+            (Dimension::Tex2d, Swizzle::SW_64KB_S, 4, 128, 64, 1),
+            (Dimension::Tex2d, Swizzle::SW_64KB_D, 16, 64, 32, 1),
+            (Dimension::Tex3d, Swizzle::SW_64KB_S, 4, 32, 16, 12),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: dim,
+                width,
+                height,
+                depth,
+                mips: 2,
+                element_bytes: bpe,
+                block: 1,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap();
+            for i in 0..3 {
+                assert_eq!(1u32 << layout.block_log2[i], layout.block[i]);
+            }
+            let row_pitch = width as usize * bpe as usize;
+            let depth_pitch = row_pitch * height as usize;
+            let linear: Vec<u8> = (0..(depth_pitch * depth as usize))
+                .map(|i| ((i * 31 + 7) & 0xff) as u8)
+                .collect();
+            let mut tiled = vec![0u8; layout.size as usize];
+            layout.tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch).unwrap();
+            let mut round = vec![0u8; linear.len()];
+            layout.detile(&tiled, 0, 0, &mut round, row_pitch, depth_pitch).unwrap();
+            assert_eq!(round, linear);
         }
     }
 }

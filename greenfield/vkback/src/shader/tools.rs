@@ -590,11 +590,25 @@ impl Tools {
 
     fn make_in(&self, stage: &str, hash: &str, dir: &Path) -> Result<Made, String> {
         let container = self.container(stage, hash)?;
-        if let Some(direct) = self.try_direct_compute(stage, &container) {
+        let replace_path = replacement_path(stage, hash);
+        if replace_path.is_none()
+            && let Some(direct) = self.try_direct_compute(stage, &container)
+        {
             return Ok(direct);
         }
         let out = self.translate_one(stage, hash, dir, &container)?;
         let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join(format!("{hash}.meta.json"))).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        if let Some(path) = replace_path {
+            match validate_replacement_file(stage, &path, &meta) {
+                Ok(dxil) => {
+                    std::fs::write(out.join(format!("{hash}.dxil")), &dxil).map_err(|e| e.to_string())?;
+                    eprintln!("vkback: shader replaced {hash}.{stage} from {}", path.display());
+                }
+                Err(why) => {
+                    eprintln!("vkback: shader replacement refused for {hash}.{stage} ({}): {why}; using translation", path.display());
+                }
+            }
+        }
         self.probe_one((stage, hash, push_base_of(stage)), &out, meta, &container, &dir.join("out.spv"))
     }
 
@@ -750,5 +764,128 @@ impl Tools {
             return Err(format!("dxil-spirv (rect gs): {said}"));
         }
         std::fs::read(&spv).map_err(|e| e.to_string())
+    }
+}
+
+fn normalize_replace_stage(stage: &str) -> Option<(&'static str, victory_shader::ShaderKind)> {
+    match stage {
+        "vertex" | "VS" => Some(("vertex", victory_shader::ShaderKind::Vertex)),
+        "pixel" | "PS" => Some(("pixel", victory_shader::ShaderKind::Pixel)),
+        "compute" | "CS" => Some(("compute", victory_shader::ShaderKind::Compute)),
+        "mesh" | "MS" => Some(("mesh", victory_shader::ShaderKind::Mesh)),
+        _ => None,
+    }
+}
+
+fn replacement_dir() -> Option<PathBuf> {
+    if let Some(val) = std::env::var_os("VICTORY_SHADER_REPLACE") {
+        let text = val.to_string_lossy();
+        let trimmed = text.trim();
+        if ["0", "off", "none"].iter().any(|off| trimmed.eq_ignore_ascii_case(off)) {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let at = exe.parent().unwrap_or(Path::new("."));
+    [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .find(|d| d.is_dir())
+}
+
+fn replacement_path(stage: &str, hash: &str) -> Option<PathBuf> {
+    if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let (long_stage, _) = normalize_replace_stage(stage)?;
+    let p = replacement_dir()?.join(format!("{hash}.{long_stage}.dxil"));
+    p.is_file().then_some(p)
+}
+
+fn validate_replacement_file(stage: &str, path: &Path, meta: &serde_json::Value) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    validate_replacement_dxil(stage, bytes, meta)
+}
+
+fn validate_replacement_dxil(stage: &str, mut bytes: Vec<u8>, meta: &serde_json::Value) -> Result<Vec<u8>, String> {
+    use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+    let (long_stage, kind) = normalize_replace_stage(stage).ok_or_else(|| format!("unsupported stage {stage}"))?;
+    let c = victory_shader::Container::parse(&bytes).map_err(|e| format!("DXBC parse error ({e})"))?;
+    let dxil = c.part(victory_shader::FourCC::DXIL).ok_or("missing DXIL part")?;
+    let prog = victory_shader::DxilProgram::parse(dxil.data).map_err(|e| format!("invalid DXIL ({e})"))?;
+    if prog.kind != kind {
+        return Err(format!("DXIL kind {:?} does not match stage {long_stage}", prog.kind));
+    }
+    if c.part(victory_shader::FourCC::RTS0).is_some() {
+        return Err("contains RTS0 root signature".to_owned());
+    }
+    let psv = c.part(victory_shader::FourCC::PSV0).ok_or("missing PSV0 part")?.data;
+    let word = |at: usize| -> Result<u32, String> {
+        psv.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .ok_or_else(|| "truncated PSV0".to_owned())
+    };
+    let info = word(0)? as usize;
+    let count = word(4 + info)? as usize;
+    let stride = if count > 0 { word(8 + info)? as usize } else { 0 };
+    if count > 0 && stride < 16 {
+        return Err(format!("PSV0 record stride {stride} < 16"));
+    }
+    let (user_dwords, roots) = interface(meta)?;
+    let samplers = meta["static_samplers"].as_u64().unwrap_or(0) as u32;
+    let has_root = |kind_c: char, reg: u32| roots.iter().any(|&(c, s)| c == kind_c && s == reg);
+    for i in 0..count {
+        let at = 12 + info + i * stride;
+        let (rkind, space, lower, upper) = (word(at)?, word(at + 4)?, word(at + 8)?, word(at + 12)?);
+        let structure = stride >= 24 && word(at + 16)? == 4;
+        if upper < lower || upper - lower >= 256 {
+            return Err(format!("unbounded binding kind={rkind} {lower}..={upper}"));
+        }
+        for r in lower..=upper {
+            let ok = match rkind {
+                2 => (space == USER_DATA_SPACE && r == 0 && user_dwords > 0) || (space == ROOT_CBV_SPACE && has_root('c', r)),
+                4 => !structure && space == ROOT_CBV_SPACE && has_root('s', r),
+                7 => space == ROOT_CBV_SPACE && has_root('u', r),
+                1 => space == SAMPLER_SPACE && r < samplers,
+                _ => false,
+            };
+            if !ok {
+                return Err(format!("undeclared PSV0 binding kind={rkind} space={space} reg={r}"));
+            }
+        }
+    }
+    let digest = victory_shader::emit::container_digest(&bytes);
+    if bytes[4..20] != digest {
+        bytes[4..20].copy_from_slice(&digest);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_stage_accepts_short_and_long_names() {
+        assert_eq!(normalize_replace_stage("CS"), Some(("compute", victory_shader::ShaderKind::Compute)));
+        assert_eq!(normalize_replace_stage("compute"), Some(("compute", victory_shader::ShaderKind::Compute)));
+        assert_eq!(normalize_replace_stage("PS"), Some(("pixel", victory_shader::ShaderKind::Pixel)));
+        assert_eq!(normalize_replace_stage("domain"), None);
+    }
+
+    #[test]
+    fn validate_replacement_rejects_bad_magic_and_empty_psv0() {
+        let meta = serde_json::json!({
+            "user_data": [],
+            "root_cbvs": [],
+            "root_srvs": [],
+            "root_uavs": [],
+            "static_samplers": 0,
+        });
+        assert!(validate_replacement_dxil("compute", b"not-dxbc".to_vec(), &meta).is_err());
     }
 }

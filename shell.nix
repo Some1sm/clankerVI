@@ -30,6 +30,7 @@ pkgs.mkShell {
     glslang
     shaderc
     spirv-tools
+    directx-shader-compiler
     pkgsCross.mingwW64.stdenv.cc
     wineWow64Packages.staging
     libdrm

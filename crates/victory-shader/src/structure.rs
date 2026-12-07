@@ -57,8 +57,12 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// Intrusive hash-chain next pointer per node (`u32::MAX` = end).
+    next: Vec<u32>,
+    /// Power-of-two bucket heads into [`Self::nodes`] (`u32::MAX` = empty).
+    buckets: Vec<u32>,
+    /// Direct-mapped CUDD-style `ite(f, g, h) -> r` cache (power-of-two length).
+    ite_cache: Vec<(Bool, Bool, Bool, Bool)>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -76,7 +80,7 @@ struct Fx(u64);
 
 impl Hasher for Fx {
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -113,6 +117,26 @@ pub(crate) struct Meets {
     none: Map<Box<[u32]>, usize>,
 }
 
+const ITE_EMPTY: (Bool, Bool, Bool, Bool) = (Bool(u32::MAX), Bool(0), Bool(0), Bool(0));
+const ITE_INIT_LEN: usize = 1 << 11; // 2048 slots (32 KiB)
+const ITE_MAX_LEN: usize = 1 << 19; // 524288 slots (8 MiB)
+
+#[inline]
+fn hash_node(v: u32, lo: Bool, hi: Bool) -> usize {
+    let mut h = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (lo.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (hi.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (h ^ (h >> 31)) as usize
+}
+
+#[inline]
+fn hash_ite(f: Bool, g: Bool, h: Bool) -> usize {
+    let mut x = (f.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= (g.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= (h.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as usize
+}
+
 impl Bools {
     fn new() -> Self {
         Bools {
@@ -120,13 +144,50 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
-            memo: Map::default(),
+            next: vec![u32::MAX, u32::MAX],
+            buckets: vec![u32::MAX; 256],
+            ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
             gc_at: MAX_NODES / 2,
             overflow: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.nodes.push((TERMINAL, Bool::FALSE, Bool::FALSE));
+        self.nodes.push((TERMINAL, Bool::TRUE, Bool::TRUE));
+        self.next.clear();
+        self.next.push(u32::MAX);
+        self.next.push(u32::MAX);
+        self.buckets.fill(u32::MAX);
+        self.ite_cache.fill(ITE_EMPTY);
+        self.atoms.clear();
+        self.born.clear();
+        self.ids.clear();
+        self.gc_at = MAX_NODES / 2;
+        self.overflow = false;
+    }
+
+    fn rebuild_buckets(&mut self) {
+        let new_len = (self.nodes.len().next_power_of_two()).max(256);
+        self.buckets.clear();
+        self.buckets.resize(new_len, u32::MAX);
+        self.next.clear();
+        self.next.resize(self.nodes.len(), u32::MAX);
+        let mask = new_len - 1;
+        for idx in 2..self.nodes.len() {
+            let (v, lo, hi) = self.nodes[idx];
+            let b = hash_node(v, lo, hi) & mask;
+            self.next[idx] = self.buckets[b];
+            self.buckets[b] = idx as u32;
+        }
+        if self.ite_cache.len() < ITE_MAX_LEN && self.nodes.len() > self.ite_cache.len() / 2 {
+            let new_ite = (self.ite_cache.len() * 2).min(ITE_MAX_LEN);
+            self.ite_cache.clear();
+            self.ite_cache.resize(new_ite, ITE_EMPTY);
         }
     }
 
@@ -167,7 +228,6 @@ impl Bools {
         let mut new_nodes = Vec::with_capacity(len.min(self.gc_at));
         new_nodes.push(self.nodes[0]);
         new_nodes.push(self.nodes[1]);
-        let mut new_unique = Map::default();
         for i in 2..len {
             if !keep[i] {
                 continue;
@@ -177,12 +237,11 @@ impl Bools {
             let hi = remap[hi.0 as usize];
             let nb = Bool(new_nodes.len() as u32);
             new_nodes.push((v, lo, hi));
-            new_unique.insert((v, lo, hi), nb);
             remap[i] = nb;
         }
         self.nodes = new_nodes;
-        self.unique = new_unique;
-        self.memo.clear();
+        self.ite_cache.fill(ITE_EMPTY);
+        self.rebuild_buckets();
         self.gc_at = if self.nodes.len() >= MAX_NODES * 7 / 8 {
             usize::MAX
         } else {
@@ -234,22 +293,52 @@ impl Bools {
         self.mk(v, Bool::FALSE, Bool::TRUE)
     }
 
+    fn grow_buckets(&mut self) {
+        let new_len = self.buckets.len() * 2;
+        self.buckets.clear();
+        self.buckets.resize(new_len, u32::MAX);
+        let mask = new_len - 1;
+        for idx in 2..self.nodes.len() {
+            let (v, lo, hi) = self.nodes[idx];
+            let b = hash_node(v, lo, hi) & mask;
+            self.next[idx] = self.buckets[b];
+            self.buckets[b] = idx as u32;
+        }
+        if self.ite_cache.len() < ITE_MAX_LEN && self.nodes.len() > self.ite_cache.len() / 2 {
+            let new_ite = (self.ite_cache.len() * 2).min(ITE_MAX_LEN);
+            self.ite_cache.clear();
+            self.ite_cache.resize(new_ite, ITE_EMPTY);
+        }
+    }
+
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+        let h = hash_node(v, lo, hi);
+        let mask = self.buckets.len() - 1;
+        let mut cur = self.buckets[h & mask];
+        while cur != u32::MAX {
+            let entry = self.nodes[cur as usize];
+            if entry.0 == v && entry.1 == lo && entry.2 == hi {
+                return Bool(cur);
+            }
+            cur = self.next[cur as usize];
         }
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
         }
-        let b = Bool(self.nodes.len() as u32);
+        if self.nodes.len() > self.buckets.len() {
+            self.grow_buckets();
+        }
+        let idx = self.nodes.len() as u32;
+        let b = h & (self.buckets.len() - 1);
         self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
-        b
+        self.next.push(self.buckets[b]);
+        self.buckets[b] = idx;
+        Bool(idx)
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -273,8 +362,10 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+        let slot_idx = hash_ite(f, g, h) & (self.ite_cache.len() - 1);
+        let cached = self.ite_cache[slot_idx];
+        if cached.0 == f && cached.1 == g && cached.2 == h {
+            return cached.3;
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
@@ -283,7 +374,8 @@ impl Bools {
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
         if !self.overflow {
-            self.memo.insert((f, g, h), r);
+            let idx = hash_ite(f, g, h) & (self.ite_cache.len() - 1);
+            self.ite_cache[idx] = (f, g, h, r);
         }
         r
     }
@@ -1076,7 +1168,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b.clear();
         self.masks.clear();
         self.other.clear();
         self.seen.clear();
@@ -2772,6 +2864,8 @@ impl<'a> Lanes<'a> {
                 dirty[s] = true;
             }
         }
+        let mut forget_cache: Map<(Bool, usize), Bool> = Map::default();
+        let mut forget_memo: Map<Bool, Bool> = Map::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
@@ -2788,7 +2882,10 @@ impl<'a> Lanes<'a> {
                     }
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = self.b.forget(e, i, &mut Map::default());
+                        e = *forget_cache.entry((e, i)).or_insert_with(|| {
+                            forget_memo.clear();
+                            self.b.forget(e, i, &mut forget_memo)
+                        });
                     }
                     c = self.b.or(c, e);
                 }
@@ -2801,6 +2898,7 @@ impl<'a> Lanes<'a> {
                 }
                 if self.b.should_gc() {
                     self.gc(execs, &mut cond);
+                    forget_cache.clear();
                 }
             }
             if self.b.overflow {
@@ -2857,22 +2955,19 @@ impl<'a> Lanes<'a> {
             }
         }
         let words = n.div_ceil(64);
-        let mut pdom: Vec<Vec<u64>> = Vec::new();
+        let mut pdom: Vec<u64> = Vec::new();
         let mut divergent = vec![false; n];
         let mut div_loops: Vec<Vec<bool>> = Vec::new();
         if has_pdom {
-            let full = vec![u64::MAX; words];
-            pdom = (0..n)
-                .map(|b| {
-                    if succ[b].is_empty() {
-                        let mut v = vec![0; words];
-                        v[b / 64] |= 1 << (b % 64);
-                        v
-                    } else {
-                        full.clone()
-                    }
-                })
-                .collect();
+            pdom = vec![u64::MAX; n * words];
+            for b in 0..n {
+                if succ[b].is_empty() {
+                    let row = &mut pdom[b * words..(b + 1) * words];
+                    row.fill(0);
+                    row[b / 64] = 1u64 << (b % 64);
+                }
+            }
+            let mut scratch = vec![0u64; words];
             let mut changed = true;
             while changed {
                 changed = false;
@@ -2880,15 +2975,17 @@ impl<'a> Lanes<'a> {
                     if succ[b].is_empty() {
                         continue;
                     }
-                    let mut v = full.clone();
+                    scratch.fill(u64::MAX);
                     for &t in &succ[b] {
+                        let trow = t * words;
                         for w in 0..words {
-                            v[w] &= pdom[t][w];
+                            scratch[w] &= pdom[trow + w];
                         }
                     }
-                    v[b / 64] |= 1 << (b % 64);
-                    if v != pdom[b] {
-                        pdom[b] = v;
+                    scratch[b / 64] |= 1u64 << (b % 64);
+                    let row = &mut pdom[b * words..(b + 1) * words];
+                    if row != scratch.as_slice() {
+                        row.copy_from_slice(&scratch);
                         changed = true;
                     }
                 }
@@ -2912,8 +3009,9 @@ impl<'a> Lanes<'a> {
                 // divergent loops include their header and latch.
                 let mut seen = vec![false; n];
                 let mut stack = succ[d].clone();
+                let drow = d * words;
                 while let Some(b) = stack.pop() {
-                    if seen[b] || (b != d && (pdom[d][b / 64] >> (b % 64)) & 1 == 1) {
+                    if seen[b] || (b != d && (pdom[drow + b / 64] >> (b % 64)) & 1 == 1) {
                         continue;
                     }
                     seen[b] = true;
@@ -2994,7 +3092,7 @@ impl<'a> Lanes<'a> {
                         m != u
                             && self.index[u] < self.index[m]
                             && !self.dominates(m, u)
-                            && (pdom[u][m / 64] >> (m % 64)) & 1 == 1
+                            && (pdom[u * words + m / 64] >> (m % 64)) & 1 == 1
                     });
                 if !reaches_dom {
                     break 'check false;
@@ -3039,7 +3137,7 @@ impl<'a> Lanes<'a> {
                             m != d
                                 && self.index[d] < self.index[m]
                                 && !self.dominates(m, d)
-                                && (pdom[d][m / 64] >> (m % 64)) & 1 == 1
+                                && (pdom[d * words + m / 64] >> (m % 64)) & 1 == 1
                         });
                         if !reconverged {
                             break 'check false;
