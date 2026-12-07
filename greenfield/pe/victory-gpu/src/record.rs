@@ -251,14 +251,75 @@ pub(crate) fn taking() -> bool {
     true
 }
 
-/// Takes a unit of list calls (the outermost with those it made through other wrapped entries,
-/// in order), the slots read meanwhile going with the first.
-fn keep(calls: Vec<(Entry, u64, Vec<u8>)>, slots: Vec<u8>, targets: &[u8]) {
-    // All of the unit's slot reads in one event (`vicrec::event::SLOTS`).
-    let mut events: Vec<(u8, &[u8])> = if slots.is_empty() { vec![] } else { vec![(SLOTS, slots.as_slice())] };
-    events.extend(targets.chunks_exact(48).map(|t| (MEMORY, t)));
-    events.extend(calls.iter().map(|(_, _, p)| (CALL, p.as_slice())));
-    write_all(&events);
+/// Flush threshold for thread-local list event batching before pushing to [`crate::vklive`].
+const TL_FLUSH_AT: usize = 32 << 10;
+
+#[derive(Default)]
+struct TlBatch {
+    bytes: Vec<u8>,
+    offsets: Vec<usize>,
+}
+
+impl TlBatch {
+    fn push_event(&mut self, kind: u8, payload: &[u8]) {
+        let off = self.bytes.len();
+        self.offsets.push(off);
+        self.bytes.push(kind);
+        self.bytes.extend_from_slice(&0u64.to_le_bytes());
+        self.bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.bytes.extend_from_slice(payload);
+    }
+
+    fn flush(&mut self) {
+        if self.offsets.is_empty() {
+            return;
+        }
+        crate::vklive::write_preframed(&mut self.bytes, &self.offsets, &SEQUENCE);
+        self.bytes.clear();
+        self.offsets.clear();
+    }
+}
+
+impl Drop for TlBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Flushes any list events buffered on this thread into `vklive`'s shared stream before non-list
+/// events or cross-thread hand-offs.
+fn flush_tl_batch() {
+    TL_BATCH.with(|b| {
+        if !b.borrow().offsets.is_empty() {
+            b.borrow_mut().flush();
+        }
+    });
+}
+
+/// Buffers a unit of list calls (with its slot reads and target records) into the thread-local
+/// event batch, flushing immediately at `ListClose` or once `TL_FLUSH_AT` bytes accumulate.
+fn keep_unit(o: &mut Open) {
+    TL_BATCH.with(|b| {
+        let mut tl = b.borrow_mut();
+        if !o.slots.is_empty() {
+            tl.push_event(SLOTS, &o.slots);
+        }
+        for t in o.targets.chunks_exact(48) {
+            tl.push_event(MEMORY, t);
+        }
+        for r in &o.calls {
+            tl.push_event(CALL, &o.call_bytes[r.clone()]);
+        }
+        if o.has_close || tl.bytes.len() >= TL_FLUSH_AT {
+            tl.flush();
+        }
+    });
+    o.calls.clear();
+    o.call_bytes.clear();
+    o.slots.clear();
+    o.targets.clear();
+    o.open_list = 0;
+    o.has_close = false;
 }
 
 fn write(kind: u8, payload: &[u8]) {
@@ -267,6 +328,7 @@ fn write(kind: u8, payload: &[u8]) {
 
 /// Events written together: no other thread's event comes between them.
 fn write_all(events: &[(u8, &[u8])]) {
+    flush_tl_batch();
     crate::vklive::write(events, &SEQUENCE);
 }
 
@@ -274,6 +336,7 @@ fn write_all(events: &[(u8, &[u8])]) {
 /// lock, before the renderer can see it (`crate::maporder`).
 pub(crate) fn record_queue_call_then(entry: Entry, this: *const (), args: &[&dyn Arg], then: &mut dyn FnMut(u64)) {
     debug_assert!(entry as u16 >= Entry::Execute as u16 && entry != Entry::Execute);
+    flush_tl_batch();
     let mut payload = Vec::with_capacity(64);
     (entry as u16).put(&mut payload);
     (this as u64).put(&mut payload);
@@ -287,13 +350,17 @@ pub(crate) fn record_queue_call_then(entry: Entry, this: *const (), args: &[&dyn
 #[derive(Default)]
 struct Open {
     depth: u32,
-    calls: Vec<(Entry, u64, Vec<u8>)>,
+    open_list: u64,
+    has_close: bool,
+    calls: Vec<std::ops::Range<usize>>,
+    call_bytes: Vec<u8>,
     slots: Vec<u8>,
     /// Live: target records the calls read ([`target`]), 48-byte MEMORY payloads.
     targets: Vec<u8>,
 }
 
 thread_local! {
+    static TL_BATCH: std::cell::RefCell<TlBatch> = std::cell::RefCell::new(TlBatch::default());
     static OPEN: std::cell::RefCell<Open> = std::cell::RefCell::new(Open::default());
     /// Live slot-read dedupe: the list this thread records and the words of the dedupable slots
     /// it has sent for it since (cleared when the thread records another list, a reset or a
@@ -313,11 +380,19 @@ fn dedupe_mode() -> u8 {
 }
 
 /// Appends one 20-byte slot read (`handle`, three descriptor words) to `out`.
+#[inline]
 fn append_slot(out: &mut Vec<u8>, handle: u64, words: [u32; 3]) {
-    out.extend_from_slice(&handle.to_le_bytes());
-    for w in words {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
+    let h = handle.to_le_bytes();
+    let w0 = words[0].to_le_bytes();
+    let w1 = words[1].to_le_bytes();
+    let w2 = words[2].to_le_bytes();
+    let rec = [
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+        w0[0], w0[1], w0[2], w0[3],
+        w1[0], w1[1], w1[2], w1[3],
+        w2[0], w2[1], w2[2], w2[3],
+    ];
+    out.extend_from_slice(&rec);
 }
 
 /// A slot read the standalone binding leaves out itself (a repeated table, `draw::State::bind`):
@@ -350,14 +425,13 @@ pub(crate) struct Unit(());
 
 impl Drop for Unit {
     fn drop(&mut self) {
-        let done = OPEN.with(|o| {
+        OPEN.with(|o| {
             let mut o = o.borrow_mut();
             o.depth -= 1;
-            (o.depth == 0).then(|| (std::mem::take(&mut o.calls), std::mem::take(&mut o.slots), std::mem::take(&mut o.targets)))
+            if o.depth == 0 {
+                keep_unit(&mut o);
+            }
         });
-        if let Some((calls, slots, targets)) = done {
-            keep(calls, slots, &targets);
-        }
     }
 }
 
@@ -366,13 +440,13 @@ impl Drop for Unit {
 /// calls are written at once.
 pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> Option<Unit> {
     let list = (entry as u16) < Entry::Execute as u16;
-    let mut payload = Vec::with_capacity(64);
-    (entry as u16).put(&mut payload);
-    (this as u64).put(&mut payload);
-    for a in args {
-        a.put(&mut payload);
-    }
     if !list {
+        let mut payload = Vec::with_capacity(64);
+        (entry as u16).put(&mut payload);
+        (this as u64).put(&mut payload);
+        for a in args {
+            a.put(&mut payload);
+        }
         if entry == Entry::Execute {
             // The slots made by index since the last submission, right before it (one unit).
             let loose = take_loose();
@@ -397,8 +471,21 @@ pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> O
     }
     OPEN.with(|o| {
         let mut o = o.borrow_mut();
+        if o.depth == 0 {
+            o.open_list = this as u64;
+        }
+        if entry == Entry::ListClose {
+            o.has_close = true;
+        }
         o.depth += 1;
-        o.calls.push((entry, this as u64, payload));
+        let start = o.call_bytes.len();
+        (entry as u16).put(&mut o.call_bytes);
+        (this as u64).put(&mut o.call_bytes);
+        for a in args {
+            a.put(&mut o.call_bytes);
+        }
+        let end = o.call_bytes.len();
+        o.calls.push(start..end);
     });
     Some(Unit(()))
 }
@@ -588,7 +675,7 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
             return false;
         }
         {
-            let list = o.calls.first().map_or(0, |c| c.1);
+            let list = o.open_list;
             let repeat = SENT.with(|m| {
                 let mut m = m.borrow_mut();
                 if m.0 != list {

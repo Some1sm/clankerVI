@@ -300,6 +300,23 @@ fn lock_counted<T>(m: &'static Mutex<T>, at: usize) -> std::sync::MutexGuard<'st
     g
 }
 
+/// Appends pre-framed `[kind(1), 0u64(seq_placeholder), len(4), payload...]` events from a
+/// thread-local batch under one [`BUF`] lock, assigning monotonic sequence numbers in batch order.
+pub(crate) fn write_preframed(bytes: &mut [u8], offsets: &[usize], sequence: &AtomicU64) {
+    if offsets.is_empty() {
+        return;
+    }
+    let mut b = lock_counted(&BUF, 0);
+    let base = sequence.fetch_add(offsets.len() as u64, Relaxed);
+    for (i, &off) in offsets.iter().enumerate() {
+        bytes[off + 1..off + 9].copy_from_slice(&(base + i as u64).to_le_bytes());
+    }
+    b.extend_from_slice(bytes);
+    if b.len() >= FLUSH_AT {
+        hand_over(b, false);
+    }
+}
+
 /// Appends events (numbered from `sequence`, under the buffer's lock so the order is the
 /// sequence's); queue calls flush.
 pub(crate) fn write(events: &[(u8, &[u8])], sequence: &AtomicU64) {

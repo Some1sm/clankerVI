@@ -1009,6 +1009,8 @@ impl Live {
 
     fn run_list_inner(&mut self, list: u64, calls: &[Rec], picks: impl Iterator<Item = (usize, bool)>) {
         use Stage::*;
+        let mut slot_reads_dur = std::time::Duration::ZERO;
+        let mut slot_reads_n = 0u64;
         for (i, with_slots) in picks {
             let c = &calls[i];
             let call = match &c.call {
@@ -1041,8 +1043,11 @@ impl Live {
             }
             let seq = c.seq;
             self.be.tick(seq);
-            if with_slots {
-                self.slot_reads(&c.slots, seq);
+            if with_slots && !c.slots.is_empty() {
+                let t_slots = crate::tick::Tick::now();
+                self.slot_reads_inner(&c.slots, seq);
+                slot_reads_dur += t_slots.elapsed();
+                slot_reads_n += 1;
             }
             let be = &mut self.be;
             match call {
@@ -1204,6 +1209,9 @@ impl Live {
                     })
                 }
             }
+        }
+        if slot_reads_n > 0 {
+            self.be.pf_span("live: slot_reads in lists (resolve, cache, write_view)", slot_reads_dur, None, slot_reads_n);
         }
     }
 }

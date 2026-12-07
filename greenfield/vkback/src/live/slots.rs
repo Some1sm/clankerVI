@@ -66,7 +66,10 @@ impl Live {
         self.be.pf(if self.be.index_slots { "live: slot_reads at Execute (index slots)" } else { "live: slot_reads in lists (resolve, cache, write_view)" }, t0);
     }
 
-    fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64) {
+    pub(super) fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64) {
+        if slots.is_empty() {
+            return;
+        }
         self.ev_counts[4] += slots.len() as u64;
         let (ps, pe) = self.be.primary_view_heap();
         self.slot_cache.set_primary(ps, pe);
@@ -82,8 +85,13 @@ impl Live {
                     && *cached == r.words
                 {
                     hits += 1;
-                    if has_hooks || need_cur_reads {
+                    if need_cur_reads {
                         self.be.slot_read_at_index(r.addr, index);
+                    } else if has_hooks
+                        && u64::from(index) < crate::SLOT_STRIDES_COUNT
+                        && (self.be.slot_flags.get(index) & crate::slotcache::FLAG_HOOK) != 0
+                    {
+                        self.be.slot_read_hook(index);
                     }
                     continue;
                 }
@@ -169,9 +177,14 @@ impl Live {
             // (`forget_slots`), as for views.
             let cache_words = match resolved {
                 ResolvedRef::View(v) => {
-                    for res in v.resources() {
-                        if res != 0 && !self.known.contains(&res) {
-                            ensure_obj(&self.objects, &mut self.known, &mut self.created, &mut self.stats, &mut self.be, res, seq);
+                    match v {
+                        frame::views::ViewRef::Constant { .. } | frame::views::ViewRef::Placed { .. } => {}
+                        _ => {
+                            for res in v.resources() {
+                                if res != 0 && !self.known.contains(&res) {
+                                    ensure_obj(&self.objects, &mut self.known, &mut self.created, &mut self.stats, &mut self.be, res, seq);
+                                }
+                            }
                         }
                     }
                     true
@@ -201,7 +214,9 @@ impl Live {
             self.be.write_slot_uncounted_at(r.addr, known_index, r.words, resolved);
             has_hooks = self.be.has_slot_hooks();
             written += 1;
-            self.forget_slots();
+            if !self.be.superseded.is_empty() || !self.be.uncache.is_empty() {
+                self.forget_slots();
+            }
         }
         self.ev_counts[6] += hits;
         self.ev_counts[7] += not_view;

@@ -238,6 +238,12 @@ impl SlotFlags {
         Self { nibbles: vec![0u8; count.div_ceil(2) as usize].into_boxed_slice() }
     }
 
+    #[inline(always)]
+    pub fn get(&self, index: u32) -> u8 {
+        let idx = (index >> 1) as usize;
+        self.nibbles.get(idx).map_or(0, |&b| (b >> ((index & 1) << 2)) & 0x0f)
+    }
+
     #[inline]
     pub fn set(&mut self, index: u32, mask: u8) {
         let idx = (index >> 1) as usize;

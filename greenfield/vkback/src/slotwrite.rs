@@ -142,7 +142,7 @@ impl VulkanBackend {
     }
 
     #[cold]
-    fn slot_read_hook(&mut self, index: u32) {
+    pub(crate) fn slot_read_hook(&mut self, index: u32) {
         if !self.twins.is_empty() {
             self.twin_read(index);
         }
@@ -252,7 +252,17 @@ impl VulkanBackend {
         // What the slot showed before this write (`supersede_placed`, the idle sweep, twins). A view
         // that cannot be made below reads as null, not as the slot's previous view, as victory-gpu's
         // `HostHeap::make_at` (descriptor/host.rs: `if kept.is_none() { null_for(view, ..) }`).
-        if self.is_slot_non_null(index) {
+        let skip_buf_reset = u64::from(index) < SLOT_STRIDES_COUNT
+            && self.slot_flags.get(index) == slotcache::FLAG_BUFFER
+            && match view {
+                ViewRef::Constant { .. } => true,
+                ViewRef::Placed { resource, .. } if resource[0] == 1 => true,
+                ViewRef::Shader { desc: Some(d), .. } if d[1] == 1 || d[1] == viewdesc::SRV_STRUCTURE => true,
+                ViewRef::Unordered { desc: Some(d), .. } if d[1] == 1 => true,
+                ViewRef::Placed { unordered: false, desc: d, .. } if d[1] == viewdesc::SRV_STRUCTURE => true,
+                _ => false,
+            };
+        if !skip_buf_reset && self.is_slot_non_null(index) {
             self.slot_reset(index);
         }
         self.slot_writes.0 += 1;
@@ -275,6 +285,7 @@ impl VulkanBackend {
             ViewRef::Shader { resource, desc: Some(d) } if d[1] == 1 => {
                 let (first, num, stride, raw) = viewdesc::buffer(true, d);
                 let Some(&(base, rsize)) = self.buffers.get(&resource) else {
+                    self.slot_reset(index);
                     self.write_null_slot(index);
                     if resource == 0 {
                         return Exit::Final("the words name no buffer (resource 0)");
@@ -290,6 +301,7 @@ impl VulkanBackend {
             ViewRef::Unordered { resource, desc: Some(d), .. } if d[1] == 1 => {
                 let (first, num, stride, raw) = viewdesc::buffer(false, d);
                 let Some(&(base, rsize)) = self.buffers.get(&resource) else {
+                    self.slot_reset(index);
                     self.write_null_slot(index);
                     if resource == 0 {
                         return Exit::Final("the words name no buffer (resource 0)");

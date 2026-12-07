@@ -152,6 +152,8 @@ pub(crate) fn sync_heaps() {
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
+            let mut cmp_ns = 0u64;
+            let chunk_start = in_place.then(std::time::Instant::now);
             for &(from, to, check) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let checking = check.then(std::time::Instant::now);
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -159,16 +161,14 @@ pub(crate) fn sync_heaps() {
                 // to the range that holds its first byte.
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                 let lead = (start + first * step) as usize;
+                let part_start = changed.len();
                 let records: &[u8] = if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
-                    let at = std::time::Instant::now();
                     let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
-                    changed.clear();
                     // SAFETY: as below; title memory is read by a copy that
                     // fails where a page is not there.
                     let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
-                    out.ns[1] += since(at);
                     // (A run of marked slots is no page; nor does it ask the guards.)
                     if !port || check {
                         out.pages += 1;
@@ -202,17 +202,15 @@ pub(crate) fn sync_heaps() {
                     out.looked += count;
                     // Only the records that are not the ones last seen
                     // there (`host::Copied::changes`).
-                    changed.clear();
                     let at = std::time::Instant::now();
                     // SAFETY: the parts are ranges of the heap apart from one
                     // another, and only records that lie whole in one are its.
                     unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                    out.ns[1] += since(at);
+                    cmp_ns += since(at);
                     records
                 };
-                let at = std::time::Instant::now();
                 if check {
-                    for &index in &changed {
+                    for &index in &changed[part_start..] {
                         let off = (u64::from(index) - first) as usize * step as usize;
                         let word = records
                             .get(off..off + 4)
@@ -221,16 +219,21 @@ pub(crate) fn sync_heaps() {
                         // Renderer port #2's fallback: what no mark told of.
                         crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word == VIEW_TAG, false);
                     }
-                }
-                if !changed.is_empty() {
-                    out.mirrored += changed.len() as u64;
-                    sink.send_batch(&changed, start, step, &mut out.loose);
-                }
-                out.ns[2] += since(at);
-                if let Some(began) = checking {
-                    crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
+                    crate::port_descriptors::CHECKED[4].fetch_add(since(checking.unwrap()), Relaxed);
                 }
             }
+            let mut send_ns = 0u64;
+            if !changed.is_empty() {
+                let at = std::time::Instant::now();
+                out.mirrored += changed.len() as u64;
+                sink.send_batch(&changed, start, step, &mut out.loose);
+                send_ns = since(at);
+            }
+            if let Some(cs) = chunk_start {
+                cmp_ns = since(cs).saturating_sub(send_ns);
+            }
+            out.ns[2] += send_ns;
+            out.ns[1] += cmp_ns;
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         phase.end();

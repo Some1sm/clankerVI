@@ -1259,7 +1259,7 @@ impl VulkanBackend {
 
     /// `d` under label `k`; `end` (profile clock, `tick::Tick::ns`) when it is one span of this thread
     /// that just ended; its own time is `lat::own_time`.
-    fn pf_span(&self, k: &'static str, d: std::time::Duration, end: Option<u64>, n: u64) {
+    pub(crate) fn pf_span(&self, k: &'static str, d: std::time::Duration, end: Option<u64>, n: u64) {
         let own = end.map_or(std::time::Duration::ZERO, |end| crate::lat::own_time(&mut self.prof_open.borrow_mut(), end, d));
         let mut p = self.prof.borrow_mut();
         // Few labels (about 80): a linear scan by address beats hashing the text; a hit moves one
@@ -4075,10 +4075,12 @@ impl Backend for VulkanBackend {
             st.dispatches = self.dispatches - d0;
             st.draws = self.draws - w0;
             st.indirects = self.indirects - i0;
-            for (k, v) in self.issues.iter().filter(|_| !self.live) {
-                let d = v.n - is0.get(k).copied().unwrap_or(0);
-                if d > 0 {
-                    st.issues.insert(k.to_owned(), d);
+            if !self.live {
+                for (k, v) in self.issues.iter() {
+                    let d = v.n - is0.get(k).copied().unwrap_or(0);
+                    if d > 0 {
+                        st.issues.insert(k.to_owned(), d);
+                    }
                 }
             }
         }
